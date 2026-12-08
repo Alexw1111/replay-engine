@@ -24,7 +24,7 @@ import numpy as np
 
 _pd, _pi, _pb = C.POINTER(C.c_double), C.POINTER(C.c_int64), C.POINTER(C.c_uint8)
 _CB = C.CFUNCTYPE(C.c_int32, C.c_int64, C.c_int64, C.c_int64, C.c_int64, C.c_double)
-_HOW = ("through", "queue")
+_HOW = ("through", "queue", "taker_hedge", "taker_arb", "taker_pair")
 
 
 class _Call(C.Structure):  # `Call` of src/args.rs, same field order
@@ -76,7 +76,7 @@ class Library:
         fills = {}
         out = {"n_fills": np.zeros(2, np.int64), "stat": np.zeros(64), "stat_names": np.zeros(2048, np.uint8)}
         for pre, prints in (("pf", arrays.get("pf_pt")), ("pm", arrays.get("pm_tt"))):
-            cap = max(1, 0 if prints is None else len(prints))  # at most one fill per print
+            cap = max(1, (0 if prints is None else len(prints)) + 8192)  # maker prints + taker IOC fills
             fills[pre] = [np.empty(cap, dt) for dt in (np.int64, np.int64, np.float64, np.float64, np.int64)]
             out.update(zip((f"o_{pre}_{n}" for n in ("t", "k", "px", "f", "how")), fills[pre]))
         if TRACE_CAP > 0:

@@ -10,13 +10,40 @@
 use crate::args::{Args, Res};
 use crate::num::{bis, interp, level_size, mn, mx, rnd, EPS};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 pub const NEG: i64 = -1_000_000_000_000_000;
 pub const ACT_CANCEL: i64 = 0;
 pub const ACT_PLACE: i64 = 1;
 pub const HOW_THROUGH: i64 = 0;
 pub const HOW_QUEUE: i64 = 1;
+pub const HOW_TAKER_HEDGE: i64 = 2;
+pub const HOW_TAKER_ARB: i64 = 3;
+pub const HOW_TAKER_PAIR: i64 = 4;
+
+/// Exact live Predict.fun taker fee per share (`0.02 * min(p, 1-p) * fee_mult`).
+#[inline(always)]
+pub fn pf_taker_fee(px: f64, fee_mult: f64) -> f64 {
+    0.02 * mn(px, 1.0 - px) * fee_mult
+}
+
+/// Exact live Polymarket crypto taker fee per share (`0.07 * p * (1-p) * fee_mult`).
+#[inline(always)]
+pub fn pm_taker_fee(px: f64, fee_mult: f64) -> f64 {
+    0.07 * px * (1.0 - px) * fee_mult
+}
+
+/// Engine-tracked future-L2 real-fee taker IOC counters (kept separate from `N_G` for 100% ABI parity).
+#[derive(Clone, Copy, Default)]
+pub struct TakerStat {
+    pub att: [i64; 2],
+    pub fills: [i64; 2],
+    pub sh: [f64; 2],
+    pub fee: [f64; 2],
+    pub hedge_fills: i64,
+    pub arb_fills: i64,
+    pub pair_fills: i64,
+}
 
 // engine counters (`Core::stat`); `+ v` where marked
 pub const G_JOINS: usize = 0; // + v
@@ -269,6 +296,9 @@ pub struct Ev {
     px: f64,
     sz: f64,
     t_dec: i64,
+    fee_mult: f64,
+    depth_frac: f64,
+    ttl_ms: i64,
 }
 impl PartialEq for Ev {
     fn eq(&self, o: &Self) -> bool {
@@ -331,6 +361,11 @@ pub struct Core<'a> {
     trace: *mut f64,
     trace_cap: usize,
     pub n_trace: usize,
+    /// future-L2 real-fee taker IOC state (strictly independent of resting maker `infl`)
+    pub taker_infl: [[bool; 2]; 2],
+    pub taker_pend_yes: [f64; 2],
+    pub taker_stat: TakerStat,
+    taker_consumed: [[HashMap<i64, (f64, i64)>; 2]; 2],
 }
 
 impl<'a> Core<'a> {
@@ -370,6 +405,10 @@ impl<'a> Core<'a> {
             trace: std::ptr::null_mut(),
             trace_cap: 0,
             n_trace: 0,
+            taker_infl: [[false; 2]; 2],
+            taker_pend_yes: [0.0; 2],
+            taker_stat: TakerStat::default(),
+            taker_consumed: [[HashMap::new(), HashMap::new()], [HashMap::new(), HashMap::new()]],
             f,
             p,
         }
@@ -386,7 +425,191 @@ impl<'a> Core<'a> {
     #[allow(clippy::too_many_arguments)]
     fn push(&mut self, t: i64, kind: i64, k: usize, act: i64, px: f64, sz: f64, t_dec: i64) {
         self.seq += 1;
-        self.heap.push(Ev { t, seq: self.seq, kind, k, act, px, sz, t_dec });
+        self.heap.push(Ev {
+            t, seq: self.seq, kind, k, act, px, sz, t_dec,
+            fee_mult: 1.0, depth_frac: 1.0, ttl_ms: 0,
+        });
+    }
+
+    /// True if observed top ask at `obs_row` is already depleted within `deplete_ttl_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_ask_depleted(
+        &self, v: usize, k: usize, obs_row: usize, ask_obs: f64, t_dec: i64,
+        depth_frac: f64, deplete_ttl_ms: i64, min_sz_e: f64,
+    ) -> bool {
+        let key = (ask_obs * 10_000.0).round() as i64;
+        if let Some(&(u_prev, t_prev)) = self.taker_consumed[v][k].get(&key) {
+            if t_dec - t_prev < deplete_ttl_ms {
+                let lv = self.f.lv[v];
+                let top_sz = self.f.sz[v][1 - k][obs_row * lv];
+                if top_sz * depth_frac - u_prev < min_sz_e {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Submit a future-L2 real-fee Taker IOC order on `(v, k)` at `t_dec`.
+    /// Enforces per-side in-flight lock, PF order budget, and exact wire latency.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_taker_ioc(
+        &mut self, v: usize, k: usize, t_dec: i64, limit_px: f64, qty: f64,
+        tag_how: i64, fee_mult: f64, depth_frac: f64, deplete_ttl_ms: i64,
+    ) -> bool {
+        if self.taker_infl[v][k] {
+            return false;
+        }
+        if v == 0 && self.p.use_bud {
+            if self.bud_tok < 1.0 {
+                return false;
+            }
+            self.bud_tok -= 1.0;
+        }
+        let lat_ms = self.order_lat(v, t_dec, false);
+        self.taker_infl[v][k] = true;
+        self.taker_pend_yes[v] += if k == 0 { qty } else { -qty };
+        self.in_flight[v] += 1;
+        self.taker_stat.att[v] += 1;
+        self.seq += 1;
+        self.heap.push(Ev {
+            t: t_dec + lat_ms,
+            seq: self.seq,
+            kind: 18 + v as i64,
+            k,
+            act: tag_how,
+            px: limit_px,
+            sz: qty,
+            t_dec,
+            fee_mult,
+            depth_frac,
+            ttl_ms: deplete_ttl_ms,
+        });
+        true
+    }
+
+    /// Walk opposing bid levels at `cur[v]` to BUY token `k` as strict IOC up to `limit_px`,
+    /// deducting 15s-TTL consumed L2 liquidity and exact live venue taker fees.
+    fn walk_ioc_buy(
+        &mut self, v: usize, k: usize, row: usize, need: f64, limit_px: f64,
+        fee_mult: f64, depth_frac: f64, t_now: i64, deplete_ttl_ms: i64,
+    ) -> (f64, f64, f64, f64) {
+        if need <= EPS {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let lv = self.f.lv[v];
+        let o = row * lv;
+        let opp_px = &self.f.px[v][1 - k][o..o + lv];
+        let opp_sz = &self.f.sz[v][1 - k][o..o + lv];
+        let mut rem = need;
+        let mut cost_ex = 0.0;
+        let mut fees = 0.0;
+        let cons = &mut self.taker_consumed[v][k];
+        for j in 0..lv {
+            if rem <= EPS {
+                break;
+            }
+            let op = opp_px[j];
+            let osz = opp_sz[j];
+            if !op.is_finite() || op <= 0.0 || !osz.is_finite() || osz <= 0.0 {
+                continue;
+            }
+            let ask_p = rnd(1.0 - op, 1e4);
+            if !(0.01..=0.99).contains(&ask_p) {
+                continue;
+            }
+            if ask_p > limit_px + EPS {
+                break;
+            }
+            let key = (ask_p * 10_000.0).round() as i64;
+            let mut used = 0.0;
+            if let Some(&(u_prev, t_prev)) = cons.get(&key) {
+                if t_now - t_prev < deplete_ttl_ms {
+                    used = u_prev;
+                } else {
+                    cons.remove(&key);
+                }
+            }
+            let avail = osz * depth_frac - used;
+            if avail <= EPS {
+                continue;
+            }
+            let tk = mn(rem, avail);
+            let f_sh = if v == 0 { pf_taker_fee(ask_p, fee_mult) } else { pm_taker_fee(ask_p, fee_mult) };
+            cost_ex += tk * ask_p;
+            fees += tk * f_sh;
+            rem -= tk;
+            cons.insert(key, (used + tk, t_now));
+        }
+        let filled = need - rem;
+        if filled <= EPS {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let eff_px = (cost_ex + fees) / filled;
+        (filled, cost_ex, fees, eff_px)
+    }
+
+    /// A future-L2 Taker IOC reaches venue `v` at `e.t`.
+    fn land_taker(&mut self, v: usize, e: Ev, out: &mut Out) -> Res<()> {
+        let (t_ev, k) = (e.t, e.k);
+        self.taker_infl[v][k] = false;
+        self.taker_pend_yes[v] -= if k == 0 { e.sz } else { -e.sz };
+        self.in_flight[v] = (self.in_flight[v] - 1).max(0);
+        let dt_l = t_ev - e.t_dec;
+        self.lat_ewma[v] = 0.75 * self.lat_ewma[v] + 0.25 * dt_l as f64;
+        self.lat_ring[v][(self.lat_ridx[v] & 7) as usize] = dt_l as f64;
+        self.lat_ridx[v] += 1;
+        self.lats[v].push(dt_l);
+
+        let cur = self.cur[v];
+        if cur < 0 || t_ev > self.p.hi_t {
+            return Ok(());
+        }
+        let (f, c_ex, fee_u, eff_px) = self.walk_ioc_buy(
+            v, k, cur as usize, e.sz, e.px, e.fee_mult, e.depth_frac, t_ev, e.ttl_ms,
+        );
+        if f >= self.p.min_size - EPS {
+            let n = out.n[v];
+            if n >= out.cap[v] {
+                return Err(format!("fill buffer of venue {v} too small (taker)"));
+            }
+            // SAFETY: `out`'s buffers hold `cap[v]` entries each (verified by `replay` contract)
+            unsafe {
+                *out.t[v].add(n) = t_ev;
+                *out.k[v].add(n) = k as i64;
+                *out.px[v].add(n) = eff_px;
+                *out.f[v].add(n) = f;
+                *out.how[v].add(n) = e.act;
+            }
+            out.n[v] = n + 1;
+            let tot_c = c_ex + fee_u;
+            self.spent[v] += tot_c;
+            self.cost[v][k] += tot_c;
+            self.pos[v][k] += f;
+            self.taker_stat.fills[v] += 1;
+            self.taker_stat.sh[v] += f;
+            self.taker_stat.fee[v] += fee_u;
+            match e.act {
+                HOW_TAKER_HEDGE => self.taker_stat.hedge_fills += 1,
+                HOW_TAKER_PAIR => self.taker_stat.pair_fills += 1,
+                _ => self.taker_stat.arb_fills += 1,
+            }
+            let pf_n = self.pos[0][0] - self.pos[0][1];
+            let pm_n = self.pos[1][0] - self.pos[1][1];
+            self.stat[G_MAX_ABS_NET] = mx(self.stat[G_MAX_ABS_NET], (pf_n + pm_n).abs());
+            if let Some((lt, lk)) = self.last_fill[1 - v] {
+                if lk == k && (t_ev - lt) <= 10_000 {
+                    self.stat[G_SAME_DIR] += 1.0;
+                } else if lk != k && (t_ev - lt) <= 60_000 {
+                    self.stat[G_OPP_DIR] += 1.0;
+                }
+            }
+            self.last_fill[v] = Some((t_ev, k));
+            self.sched(v, t_ev);
+            let t_seen = t_ev + self.sync_lag(t_ev);
+            self.push(t_seen, 12 + v as i64, 0, 0, if k == 0 { f } else { -f }, 0.0, 0);
+        }
+        Ok(())
     }
 
     /// Ask for a decision of venue `v` at `t_w` (once per time; nothing after the quoting window).
@@ -693,7 +916,7 @@ fn decide<S: Strategy>(c: &mut Core, s: &mut S, v: usize, t: i64) {
     }
 }
 
-fn dyn_event<S: Strategy>(c: &mut Core, s: &mut S, e: Ev) {
+fn dyn_event<S: Strategy>(c: &mut Core, s: &mut S, e: Ev, out: &mut Out) -> Res<()> {
     match e.kind {
         10 | 11 => c.land((e.kind - 10) as usize, e),
         12 | 13 => {
@@ -710,8 +933,10 @@ fn dyn_event<S: Strategy>(c: &mut Core, s: &mut S, e: Ev) {
             decide(c, s, v, e.t);
         }
         16 | 17 => c.rest_seen[(e.kind - 16) as usize][e.k] = e.act != 0,
+        18 | 19 => c.land_taker((e.kind - 18) as usize, e, out)?,
         _ => {}
     }
+    Ok(())
 }
 
 /// `np.percentile(lats, 99)` (linear method).
@@ -755,7 +980,7 @@ pub unsafe fn replay<S: Strategy>(c: &mut Core, s: &mut S, out: &mut Out) -> Res
                 break;
             }
             let e = c.heap.pop().unwrap();
-            dyn_event(c, s, e);
+            dyn_event(c, s, e, out)?;
         }
         match evk {
             0 => {
@@ -800,12 +1025,11 @@ pub unsafe fn replay<S: Strategy>(c: &mut Core, s: &mut S, out: &mut Out) -> Res
     Ok(())
 }
 
-/// The whole call for a strategy: settings, market data and buffers from `a`, the replay, the fill counts and the
-/// trace count back into `n_fills` / `n_trace`. Returns the engine counters.
+/// The whole call for a strategy, also returning engine-tracked future-L2 taker IOC telemetry.
 ///
 /// # Safety
 /// As `Args::new`.
-pub unsafe fn run_engine<S: Strategy>(a: &Args, s: &mut S) -> Res<[f64; N_G]> {
+pub unsafe fn run_engine_with_taker<S: Strategy>(a: &Args, s: &mut S) -> Res<([f64; N_G], TakerStat)> {
     let ep = EP::from_args(a)?;
     let feed = Feed::from_args(a, &ep)?;
     let mut core = Core::new(feed, ep);
@@ -823,5 +1047,29 @@ pub unsafe fn run_engine<S: Strategy>(a: &Args, s: &mut S) -> Res<[f64; N_G]> {
     if nt_len > 0 {
         *nt = core.n_trace as i64;
     }
-    Ok(core.stat)
+    Ok((core.stat, core.taker_stat))
+}
+
+/// The whole call for a strategy: settings, market data and buffers from `a`, the replay, the fill counts and the
+/// trace count back into `n_fills` / `n_trace`. Returns the engine counters.
+///
+/// # Safety
+/// As `Args::new`.
+pub unsafe fn run_engine<S: Strategy>(a: &Args, s: &mut S) -> Res<[f64; N_G]> {
+    Ok(run_engine_with_taker(a, s)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taker_fee_schedules_match_exchange_rules() {
+        assert!((pf_taker_fee(0.50, 1.0) - 0.010).abs() < 1e-12);
+        assert!((pf_taker_fee(0.20, 1.0) - 0.004).abs() < 1e-12);
+        assert!((pf_taker_fee(0.80, 1.25) - 0.005).abs() < 1e-12);
+        assert!((pm_taker_fee(0.50, 1.0) - 0.0175).abs() < 1e-12);
+        assert!((pm_taker_fee(0.20, 1.0) - 0.0112).abs() < 1e-12);
+        assert!((pm_taker_fee(0.50, 1.25) - 0.021875).abs() < 1e-12);
+    }
 }
