@@ -23,13 +23,13 @@ class TouchQuoter(RE.Strategy):
     def side(self, e, v, k, t):
         row = int(e.row[v])
         best = float(self.top[v][k][row])
-        net = (e.pos[0, 0] - e.pos[0, 1]) + (e.pos[1, 0] - e.pos[1, 1])   # signed YES shares over both venues
+        net = e.pos[0] - e.pos[1] + e.peer_net                            # signed YES shares over both venues
         adding = net > 0 if k == 0 else net < 0
         want = best - TICK * (2 if adding else 1)
         if abs(net) >= MAX_NET and adding:
             want = 0.0                                                    # full: quote the reducing side only
-        if e.rest[v, k]:
-            return RE.KEEP if abs(e.b[v, k] - want) < 1e-9 else RE.cancel()
+        if e.rest[k]:
+            return RE.KEEP if abs(e.b[k] - want) < 1e-9 else RE.cancel()
         return RE.place(round(want, 4), SIZE) if want >= TICK else RE.KEEP
 
 

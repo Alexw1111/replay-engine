@@ -53,17 +53,18 @@ _KIND = {np.dtype(np.float64): 0, np.dtype(np.int64): 1, np.dtype(np.uint8): 2}
 
 
 def native(a) -> np.ndarray:
-    """`a` in the engine's terms: contiguous f64, i64 or (for flags) u8; `a` itself when it already is."""
+    """`a` in the engine's terms: contiguous, aligned f64, i64 or (for flags) u8; `a` itself when it already is."""
     a = np.asarray(a)
     dt = np.uint8 if a.dtype.kind == "b" or a.dtype == np.uint8 else np.int64 if a.dtype.kind in "iu" else np.float64
-    return np.ascontiguousarray(a, dtype=dt)
+    return np.require(a, dt, ("C", "A"))
 
 
 def threads() -> int:
-    """Cores to use: `REPLAY_THREADS`, else the ones this process may run on (all processor groups on Windows)."""
-    n = os.environ.get("REPLAY_THREADS")
-    if n:
-        return int(n)
+    """Cores to use: `REPLAY_THREADS` when positive, else the ones this process may run on (from Python 3.13 on, all
+    processor groups on Windows; before, the 64 of one group at most)."""
+    n = int(os.environ.get("REPLAY_THREADS") or 0)
+    if n > 0:
+        return n
     if hasattr(os, "process_cpu_count"):
         return os.process_cpu_count() or 1
     return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -148,7 +149,7 @@ class _Calls:
         msg = self.errs.raw[512 * j: 512 * j + 512].split(b"\0", 1)[0]
         if msg:
             text = msg.decode(errors="replace")
-            return OverflowError(text) if "too small" in text else RuntimeError(text)
+            return OverflowError(text) if "too small" in text and "`o_p" in text else RuntimeError(text)
         raw = self.stat_names[_N_STAT_NAMES * j: _N_STAT_NAMES * (j + 1)].tobytes().split(b"\0", 1)[0]
         vals = self.stat[_N_STAT * j: _N_STAT * (j + 1)].tolist()
         stat = {name: (vals[i] if f else int(vals[i])) for i, (name, f) in enumerate(_stat_names(raw))}
@@ -197,8 +198,8 @@ class Library:
         self._fn(entry, False)(b.calls)
         r = b.result(0)
         room = room or TAKER_ROOM
-        if isinstance(r, OverflowError) and room < 1 << 20:
-            return self.replay(entry, params, arrays, callback, room * 32)
+        if isinstance(r, OverflowError) and callback is None and room < 1 << 20:
+            return self.replay(entry, params, arrays, None, room * 32)
         if isinstance(r, Exception):
             raise RuntimeError(f"{entry}: {r}")
         if TRACE_CAP > 0:
@@ -242,7 +243,7 @@ class Library:
 
 
 # ---- strategies written in Python --------------------------------------------------------------------------------
-N_VIEW = 47
+N_VIEW = 25
 MAX_WAKES = 8
 KEEP = None
 
@@ -263,33 +264,52 @@ def sell(px: float, size: float):
 
 
 class View:
-    """What the desk knows at a decision; arrays are `[venue, side]` unless noted. Read-only except `hold` (no quoting
-    on that side before that time; the engine wakes the venue when an order lands inside it)."""
+    """What the deciding desk knows at a decision: its own venue's state, and what the other site has told it. Nothing
+    else of the other venue: its desk sits at another site. Pairs are `[side]`. Read-only except `hold`."""
 
     def __init__(self, hi_t: int):
         b = self.buf = np.zeros(N_VIEW, dtype=np.float64)
-        blk = lambda j: b[4 * j: 4 * j + 4].reshape(2, 2)  # noqa: E731
-        # resting?, order in flight?, resting bid, its remaining size, size it was posted with, shares held, cash paid
-        # for them, hold-until time, resting? as the other venue sees it
-        self.rest, self.infl, self.b, self.s, self.q0 = blk(0), blk(1), blk(2), blk(3), blk(4)
-        self.pos, self.cost, self.hold, self.rest_seen = blk(5), blk(6), blk(7), blk(8)
-        # per venue: signed YES net as the OTHER venue sees it, latest book row the deciding site has (-1 none),
-        # round-trip EWMA, slowest of the last 8 round trips, orders in flight
-        self.net_seen, self.row, self.lat_ewma = b[36:38], b[38:40], b[40:42]
-        self.rtt_max, self.in_flight = b[42:44], b[44:46]
-        self._wk = np.zeros(1 + 2 * MAX_WAKES, dtype=np.float64)
+        # own venue: resting?, order in flight?, resting bid, its remaining size, size it was posted with, shares held,
+        # cash paid for them, no quoting before this time (an order that lands inside it wakes the venue)
+        self.rest, self.infl, self.b, self.s, self.q0 = b[0:2], b[2:4], b[4:6], b[6:8], b[8:10]
+        self.pos, self.cost, self.hold = b[10:12], b[12:14], b[14:16]
+        # the other venue's resting flags as told; per venue `[v]`: the latest book row this site has (NaN: none yet,
+        # so that using it as an index fails instead of reading the last row)
+        self.peer_rest, self.row = b[16:18], b[18:20]
+        self._wk = np.zeros(1 + MAX_WAKES, dtype=np.float64)
         self._hi_t = hi_t
 
     @property
-    def bud_tok(self) -> float:
-        return float(self.buf[46])
+    def peer_net(self) -> float:
+        """The other venue's signed YES net, as far as its site has told this one."""
+        return float(self.buf[20])
 
-    def wake(self, v: int, t: int) -> None:
-        """Ask for a decision of venue `v` at `t` (nothing from the end of the quoting window on)."""
+    @property
+    def lat_ewma(self) -> float:
+        """Moving average of the venue's round trips, ms."""
+        return float(self.buf[21])
+
+    @property
+    def rtt_max(self) -> float:
+        """The slowest of the venue's last 8 round trips, ms."""
+        return float(self.buf[22])
+
+    @property
+    def in_flight(self) -> int:
+        return int(self.buf[23])
+
+    @property
+    def bud_tok(self) -> float:
+        """Orders left in the budget (infinite on venue 1, which has none)."""
+        return float(self.buf[24])
+
+    def wake(self, t: int) -> None:
+        """Ask for another decision of this desk at `t` (nothing from the end of the quoting window on)."""
         n = int(self._wk[0])
-        if t < self._hi_t and n < MAX_WAKES:
-            self._wk[1 + 2 * n] = v
-            self._wk[2 + 2 * n] = t
+        if t < self._hi_t:
+            if n >= MAX_WAKES:
+                raise RuntimeError(f"more than {MAX_WAKES} wake-ups asked for in one decision")
+            self._wk[1 + n] = t
             self._wk[0] = n + 1
 
 
@@ -363,8 +383,10 @@ def run(strategy: Strategy, params: dict, arrays: dict):
                     act[0] = 0.0
                 elif a[0] in ("place", "sell"):
                     act[0], act[1], act[2] = 3.0 if a[0] == "place" else 4.0, a[1], a[2]
-                else:
+                elif a[0] == "cancel":
                     act[0] = 1.0 if a[1] else 2.0
+                else:
+                    raise ValueError(f"`side` returned {a!r}: use KEEP, cancel(), place() or sell()")
             elif what == 0:
                 strategy.begin(e, v, t)
             else:

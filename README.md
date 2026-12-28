@@ -14,8 +14,10 @@
 ## 不看未来
 
 - 站点 `s` 在时刻 `now` 决策时，只能用 `t + lag <= now` 的数据行。`lag` 由参数 `pf_local_see`、`pm_see`（东京看 pm）、`pf_see`（都柏林看 pf）、`pm_local_see` 给出。
-- 原始行情 `Feed` 对策略不可见。策略通过 `Series` 读取自己的信号和模型输出，延迟由 `Series` 内部施加，读取只能随时钟前进。lag 为负或时间倒序都会直接报错。
+- 原始行情 `Feed` 对策略不可见。策略通过 `Series` 读取自己的信号和模型输出，延迟由 `Series` 内部施加：不管按哪个时刻去问，拿到的都只是那个时刻已经到达本站点的行。lag 为负，或数据的时间戳倒序，都会直接报错。
 - 交易所的真实状态（`mkt`）和桌面知道的状态分开保存。成交立即改变前者；策略读到的 `rest`、`s`、`pos` 等，要等消息到达才会变。延迟按往返计算，订单要等回报到达才算生效。
+- 一个桌面只能读自己交易所的状态（`c.pos(v)`、`c.rest(v)` 等，`v` 必须是正在决策的那个交易所），以及对方站点已经传过来的两样东西：`c.net_seen(对方)` 和 `c.rest_seen(对方)`。读对方桌面的状态、替对方叫醒决策，回放都会当场报错停下。成交明细和计数器只在回放结束后返回。
+- 两个站点之间的消息走同一条连接，后发的不会先到。
 - 策略 crate 可以加自己的检查，例如 `nexus_v3_1/replay_rs` 拒绝不在 250 ms 时钟上的模型行。
 
 ## 接口
@@ -46,6 +48,10 @@ results = lib.replay_many("my_replay", ((p, a) for p, a in jobs), then=lambda i,
 
 继承 `RE.Strategy` 并实现 `side(e, v, k, t)`，返回 `RE.KEEP`、`RE.cancel()`、`RE.place(px, size)` 或 `RE.sell(px, size)`，然后调用 `RE.run(strategy, params, arrays)`。交易所机制和 Rust 策略完全相同，只是每次决策都回调 Python 一次，所以慢得多，适合在移植到 Rust 之前先把决策逻辑调对。示例见 `examples/touch_quoter.py`。
 
+`e` 是正在决策的那个桌面的视图，只含它自己交易所的状态，按方向取：`e.rest[k]`、`e.b[k]`、`e.s[k]`、`e.pos[k]`、`e.cost[k]`、`e.hold[k]`（可写）。对方的情况只有 `e.peer_net` 和 `e.peer_rest[k]`，都是对方站点已经传过来的。`e.row[v]` 是本站点已有的两个盘口的最新行号，还没有时是 NaN。`e.wake(t)` 让本桌面在 `t` 再决策一次。
+
+Python 策略自己拿着整轮的数组，引擎拦不住它往后读：盘口只能读到 `e.row[v]` 为止，自己的信号要自己减去延迟。
+
 ## 多核
 
 总原则：一轮就是一个任务，轮与轮之间完全独立，所以按轮并行，单轮内部不拆。
@@ -56,7 +62,7 @@ results = lib.replay_many("my_replay", ((p, a) for p, a in jobs), then=lambda i,
 | Rust 策略，50 核以上（64、128 …） | `replay_prep.shard(make, score, items)` | 默认每 48 核一个进程，每个进程各有一组引擎线程。每个进程自己读数据、做任务、算分，进程之间只传 `items` 和分数，不传数组或成交。 |
 | Python 策略 | `replay_prep.many(PyJob…)` 或 `shard(..., procs=核数)` | 每个核一个解释器（spawn 进程池）。Windows 上一个进程池最多 60 个进程，超过时自动拆成几个池并排运行。 |
 
-- 线程数取 `REPLAY_THREADS`；没设时取本进程可用的核数（`os.process_cpu_count`，Windows 11 跨所有处理器组）。
+- 线程数取 `REPLAY_THREADS`；没设或不是正数时取本进程可用的核数。Python 3.13 起用 `os.process_cpu_count`，在 Windows 11 上跨所有处理器组；3.12 及以前在 Windows 上最多只算到一个处理器组的 64 核，更多核要设 `REPLAY_THREADS`。
 - 一批里输入数组按对象只换算一次；输出按整批一次分配，每轮写入自己的那段。
 - 某轮的吃单成交槽位不够时，只把这一轮加大容量重跑，结果不变。其他错误会报出是第几个任务。
 - 批量和多进程的结果与逐轮回放逐笔相同，由 `scanners/nexus_v3_1/test_law.py` 的三个测试锁定。
@@ -73,7 +79,7 @@ results = lib.replay_many("my_replay", ((p, a) for p, a in jobs), then=lambda i,
 
 ```bash
 cargo build --release            # target/release/replay_engine.{dll,so}
-cargo test --release             # 13 项引擎测试：延迟、排队、配额、看不到未来等
+cargo test --release             # 18 项引擎测试：延迟、排队、配额、看不到未来、读不到对方桌面等
 ```
 
 策略层的测试：`scanners/nexus_v3_1/test_law.py`（含批量和多进程）、`scanners/nexus_v3/speed/parity.py`（Rust 与 Python 参考逐个决策对比）、`speed/causal.py`（截断未来数据后，结果不变）。

@@ -105,7 +105,7 @@ impl<'a> Feed<'a> {
 }
 
 /// A strategy's own time series (signals, model outputs) with the lag at which each site sees it. Reads go by the
-/// deciding site's clock and only move forward.
+/// deciding site's clock, which moves forward; a read for an earlier moment still gets only what was there then.
 pub struct Series<'a> {
     t: &'a [i64],
     lag: [i64; 2],
@@ -128,8 +128,13 @@ impl<'a> Series<'a> {
     /// The latest value site `s` has at `now`, no older than `max_age` ms.
     #[inline]
     pub fn at(&mut self, s: usize, now: i64, max_age: i64) -> Option<usize> {
-        self.n[s] = advance(self.t, self.n[s], now - self.lag[s]);
-        let i = self.n[s].checked_sub(1)?;
+        let seen = now - self.lag[s];
+        self.n[s] = advance(self.t, self.n[s], seen);
+        let mut n = self.n[s];
+        if n > 0 && self.t[n - 1] > seen {
+            n = self.t[..n].partition_point(|&t| t <= seen);
+        }
+        let i = n.checked_sub(1)?;
         (now - self.t[i] <= max_age).then_some(i)
     }
 
@@ -177,6 +182,9 @@ mod tests {
         assert_eq!(s.at(1, 2150, 10_000), Some(1));
         assert_eq!(s.before(1, 2150, 1000), Some(0));
         assert_eq!(s.at(1, 9000, 1000), None);
+        // asked about an earlier moment again, it does not answer with what came since
+        assert_eq!(s.at(1, 2150, 10_000), Some(1));
+        assert_eq!(s.at(1, 1100, 10_000), None);
         assert!(Series::new(&[2, 1], [0, 0], "x").is_err());
     }
 }

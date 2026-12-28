@@ -13,7 +13,7 @@
 //! in the same millisecond as a print does not get that print, and a cancel does not escape it.
 
 use crate::args::{Args, Res};
-use crate::feed::{advance, Feed};
+use crate::feed::{advance, sorted, Feed};
 use crate::num::{interp, level_size, mn, mx, rnd, EPS};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -186,9 +186,13 @@ impl EP {
             use_mv: a.on("use_mv")?,
             mv_bp: a.f("mv_bp")?,
         };
-        let lags = [p.see[0], p.see[1], p.taker_hold, p.settle_ms, p.scalar, [p.sync_scalar, 0]];
-        if lags.iter().flatten().any(|&x| x < 0) {
+        let lags = [p.see[0], p.see[1], p.taker_hold, p.settle_ms, [p.sync_scalar, 0]];
+        if lags.iter().flatten().any(|&x| x < 0) || p.sync_base < 0.0 || p.sync_jit < 0.0 {
             return Err("latencies, view lags, holds and settlement times cannot be negative".into());
+        }
+        // an order answered in the millisecond it was sent could be followed by another in that millisecond, for ever
+        if p.scalar.iter().any(|&x| x < 1) {
+            return Err("`pf_scalar` and `pm_scalar`, the round trips, must be at least 1 ms".into());
         }
         Ok(p)
     }
@@ -217,6 +221,7 @@ impl<'a> Wire<'a> {
         if w.mv_sig.len() != w.mv_t.len() || (!w.mv_thr.is_empty() && w.mv_thr.len() != w.mv_t.len()) {
             return Err("`mv_t`, `mv_sig`, `mv_thr` differ in length".into());
         }
+        sorted(w.mv_t, "the burst signal")?;
         if p.lat_heavy {
             if w.u.iter().any(|u| u.len() != LAT_SLOTS) {
                 return Err(format!("lat_heavy needs u_pf, u_pm, u_sy of {LAT_SLOTS} uniforms each"));
@@ -369,7 +374,7 @@ impl Stats {
     }
 }
 
-/// Engine state. Public fields are what the desks know, indexed `[venue][side]` unless noted.
+/// Engine state. A strategy reads it through the methods below, each of which answers for the deciding site only.
 pub struct Core<'a> {
     f: Feed<'a>,
     w: Wire<'a>,
@@ -379,28 +384,26 @@ pub struct Core<'a> {
     site: usize,
     seen: [[usize; 2]; 2],
 
-    pub rest: [[bool; 2]; 2],
-    pub rest_is_sell: [[bool; 2]; 2],
-    /// a quote or a cancel is on its way
-    pub infl: [[bool; 2]; 2],
-    /// the resting quote: price, size left, size it was posted with
-    pub b: [[f64; 2]; 2],
-    pub s: [[f64; 2]; 2],
-    pub q0: [[f64; 2]; 2],
-    /// shares held and what they cost
-    pub pos: [[f64; 2]; 2],
-    pub cost: [[f64; 2]; 2],
-    /// no quoting on this side before this time
-    pub hold: [[i64; 2]; 2],
-    /// venue v's resting flags and signed YES net as the other venue knows them
-    pub rest_seen: [[bool; 2]; 2],
-    pub net_seen: [f64; 2],
-    pub bud_tok: f64,
-    pub lat_ewma: [f64; 2],
-    pub in_flight: [i64; 2],
-    pub taker_infl: [[bool; 2]; 2],
-    /// signed YES shares of taker orders on their way, per venue
-    pub taker_pend_yes: [f64; 2],
+    // what each desk knows of its own venue, `[venue][side]` unless noted
+    rest: [[bool; 2]; 2],
+    rest_is_sell: [[bool; 2]; 2],
+    infl: [[bool; 2]; 2],
+    b: [[f64; 2]; 2],
+    s: [[f64; 2]; 2],
+    q0: [[f64; 2]; 2],
+    pos: [[f64; 2]; 2],
+    cost: [[f64; 2]; 2],
+    hold: [[i64; 2]; 2],
+    bud_tok: f64,
+    lat_ewma: [f64; 2],
+    in_flight: [i64; 2],
+    taker_infl: [[bool; 2]; 2],
+    taker_pend_yes: [f64; 2],
+    /// venue v's resting flags and signed YES net as the other site knows them, and when the last news from venue
+    /// v's site gets there
+    rest_seen: [[bool; 2]; 2],
+    net_seen: [f64; 2],
+    sync_last: [i64; 2],
 
     // the desk's books
     cash: [f64; 2],
@@ -429,7 +432,7 @@ pub struct Core<'a> {
     last_print: [i64; 2],
     last_fill: [Option<(i64, usize)>; 2],
     taker: [[Option<Taker>; 2]; 2],
-    /// levels we took from: price in 1/10000, shares, last time
+    /// levels we took from: price in 1/10000, shares, and until when the recorded book is taken to lack them
     used: [[Vec<(i64, f64, i64)>; 2]; 2],
     next_id: u32,
 
@@ -439,8 +442,8 @@ pub struct Core<'a> {
     wakes: [Vec<i64>; 2],
     due: [bool; 2],
 
-    pub stat: Stats,
-    pub fills: [Vec<Fill>; 2],
+    stat: Stats,
+    fills: [Vec<Fill>; 2],
     /// optional decision trace, rows of `[t, v, k, code, px, size]` (0 keep, 1 cancel, 2 re-price, 3 place, 4 sell)
     trace: Option<Vec<[f64; 6]>>,
 }
@@ -464,6 +467,7 @@ impl<'a> Core<'a> {
             hold: [[NEG; 2]; 2],
             rest_seen: [[false; 2]; 2],
             net_seen: [0.0; 2],
+            sync_last: [NEG; 2],
             bud_tok: p.bud_cap,
             lat_ewma: lat0,
             in_flight: [0, 0],
@@ -586,16 +590,51 @@ impl<'a> Core<'a> {
     }
 
     // ---- what the desk knows of its own business -------------------------------------------------------------------
+    //
+    // A desk has its own venue's state and what the other site told it, nothing else. Asking for more is a mistake in
+    // the strategy and stops the replay.
+
+    #[inline]
+    fn own(&self, v: usize) -> usize {
+        assert!(v == self.site, "the desk of venue {} asked for venue {v}'s own state", self.site);
+        v
+    }
+
+    #[inline]
+    fn peer(&self, from: usize) -> usize {
+        assert!(from != self.site, "the desk of venue {from} asked what the other site has heard of its venue");
+        from
+    }
+
+    /// The other venue's resting flags, as far as its site has told this one.
+    #[inline]
+    pub fn rest_seen(&self, from: usize) -> [bool; 2] {
+        self.rest_seen[self.peer(from)]
+    }
+
+    /// The other venue's signed YES net, as far as its site has told this one.
+    #[inline]
+    pub fn net_seen(&self, from: usize) -> f64 {
+        self.net_seen[self.peer(from)]
+    }
+
+    /// No quoting on side `k` before `t`. An order that lands inside the hold wakes the venue.
+    #[inline]
+    pub fn set_hold(&mut self, v: usize, k: usize, t: i64) {
+        self.hold[self.own(v)][k] = t;
+    }
+
+    /// Venue 0's order budget, in orders.
+    #[inline]
+    pub fn bud_tok(&self) -> f64 {
+        self.own(0);
+        self.bud_tok
+    }
 
     /// Cost of the shares held on venue `v`.
     #[inline]
     pub fn spent(&self, v: usize) -> f64 {
-        self.cost[v][0] + self.cost[v][1]
-    }
-
-    #[inline]
-    pub fn avg_cost(&self, v: usize, tok: usize) -> f64 {
-        if self.pos[v][tok] > EPS { self.cost[v][tok] / self.pos[v][tok] } else { 0.0 }
+        self.cost[self.own(v)][0] + self.cost[v][1]
     }
 
     /// Cash bound by quotes and orders that could still buy.
@@ -615,24 +654,28 @@ impl<'a> Core<'a> {
 
     /// Cash free for a new order; infinite without a cash limit.
     pub fn free_cash(&self, v: usize) -> f64 {
-        mx(0.0, self.cash[v] - self.reserved(v))
+        mx(0.0, self.cash[self.own(v)] - self.reserved(v))
     }
 
     /// Settled shares of `tok` that no order of ours is selling.
     pub fn free_shares(&self, v: usize, tok: usize) -> f64 {
         let k = 1 - tok;
-        let resting = if self.rest[v][k] && self.rest_is_sell[v][k] { self.s[v][k] } else { 0.0 };
+        let resting = if self.rest[self.own(v)][k] && self.rest_is_sell[v][k] { self.s[v][k] } else { 0.0 };
         let taking = self.taker[v][k].filter(|o| o.sell).map_or(0.0, |o| o.size);
         mx(0.0, self.settled[v][tok] - resting - self.infl_sell[v][k] - taking)
     }
 
     /// The slowest of venue `v`'s last 8 round trips.
     pub fn ring_max(&self, v: usize) -> f64 {
-        self.lat_ring[v].iter().fold(f64::MIN, |m, &x| mx(m, x))
+        self.lat_ring[self.own(v)].iter().fold(f64::MIN, |m, &x| mx(m, x))
     }
 
-    /// Asks for a decision of venue `v` at `t` (ignored outside the quoting window).
+    /// Asks for another decision of the desk's venue at `t` (ignored outside the quoting window).
     pub fn sched(&mut self, v: usize, t: i64) {
+        self.wake(self.own(v), t);
+    }
+
+    fn wake(&mut self, v: usize, t: i64) {
         let t = t.max(self.now + 1);
         if t < self.p.hi_t {
             let w = &mut self.wakes[v];
@@ -691,14 +734,18 @@ impl<'a> Core<'a> {
         ms.clamp(10, 6500)
     }
 
-    /// How long news takes from one site to the other.
-    fn sync_lag(&mut self) -> i64 {
-        if !self.p.lat_heavy {
-            return self.p.sync_scalar;
-        }
-        let u = mx(1e-6, 1.0 - self.slot_u(2, 0));
-        let jit = -self.p.sync_jit * u.ln() * if self.is_burst() { 1.35 } else { 1.0 };
-        mn(self.p.sync_base + jit, 1200.0).round_ties_even() as i64
+    /// When news sent now from venue `v`'s site reaches the other one. It travels on one connection, so nothing
+    /// overtakes what was sent before it.
+    fn sync_at(&mut self, v: usize) -> i64 {
+        let lag = if self.p.lat_heavy {
+            let u = mx(1e-6, 1.0 - self.slot_u(2, 0));
+            let jit = -self.p.sync_jit * u.ln() * if self.is_burst() { 1.35 } else { 1.0 };
+            mn(self.p.sync_base + jit, 1200.0).round_ties_even() as i64
+        } else {
+            self.p.sync_scalar
+        };
+        self.sync_last[v] = self.sync_last[v].max(self.now + lag);
+        self.sync_last[v]
     }
 
     /// The answer to an order is back after `wire` ms.
@@ -722,7 +769,7 @@ impl<'a> Core<'a> {
 
     fn bud_wait(&mut self, v: usize) {
         self.stat.budget_waits += 1;
-        self.sched(v, self.now + (((1.0 - self.bud_tok) / self.p.bud_rate).ceil() as i64).max(1));
+        self.wake(v, self.now + (((1.0 - self.bud_tok) / self.p.bud_rate).ceil() as i64).max(1));
     }
 
     /// Cuts `size` to what cash or settled shares allow; 0 when that is under the minimum.
@@ -747,7 +794,7 @@ impl<'a> Core<'a> {
 
     /// Sends a taker order on `(v, k)`. False when one is under way, the budget is empty or it cannot be paid.
     pub fn take(&mut self, v: usize, k: usize, mut o: Taker) -> bool {
-        if self.taker_infl[v][k] || (v == 0 && self.p.use_bud && self.bud_tok < 1.0) {
+        if self.taker_infl[self.own(v)][k] || (v == 0 && self.p.use_bud && self.bud_tok < 1.0) {
             return false;
         }
         o.size = self.afford(v, k, o.size, o.limit + taker_fee(v, o.limit, o.fee_mult), o.sell);
@@ -940,7 +987,8 @@ impl<'a> Core<'a> {
         let (mut shares, mut cash) = (0.0, 0.0);
         if sell {
             let tok = 1 - k;
-            self.cost[v][tok] = mx(0.0, self.cost[v][tok] - self.avg_cost(v, tok) * f);
+            let avg = if self.pos[v][tok] > EPS { self.cost[v][tok] / self.pos[v][tok] } else { 0.0 };
+            self.cost[v][tok] = mx(0.0, self.cost[v][tok] - avg * f);
             self.pos[v][tok] = mx(0.0, self.pos[v][tok] - f);
             self.settled[v][tok] = mx(0.0, self.settled[v][tok] - f);
             self.stat.sell_fills[v] += 1;
@@ -960,7 +1008,7 @@ impl<'a> Core<'a> {
             self.settle(v, k, shares, cash);
         }
         self.due[v] = true;
-        let t = self.now + self.sync_lag();
+        let t = self.sync_at(v);
         self.push(t, v, k, What::PeerNet { yes: if k == 0 { f } else { -f } });
     }
 
@@ -971,13 +1019,13 @@ impl<'a> Core<'a> {
     }
 
     /// Shares we recently took at price `key` of side `k`'s ask; the recorded book does not know they are gone.
-    fn used_at(&self, v: usize, k: usize, key: i64, keep_ms: i64) -> f64 {
-        self.used[v][k].iter().find(|x| x.0 == key && self.now - x.2 < keep_ms).map_or(0.0, |x| x.1)
+    fn used_at(&self, v: usize, k: usize, key: i64) -> f64 {
+        self.used[v][k].iter().find(|x| x.0 == key && self.now < x.2).map_or(0.0, |x| x.1)
     }
 
     /// Whether the best ask a strategy sees at `row` has too little left after our own recent takes.
-    pub fn ask_used_up(&self, v: usize, k: usize, row: usize, ask: f64, depth_frac: f64, keep_ms: i64) -> bool {
-        let used = self.used_at(v, k, price_key(ask), keep_ms);
+    pub fn ask_used_up(&self, v: usize, k: usize, row: usize, ask: f64, depth_frac: f64) -> bool {
+        let used = self.used_at(self.own(v), k, price_key(ask));
         used > 0.0 && self.bids(v, 1 - k, row).1[0] * depth_frac - used < self.p.min_size - EPS
     }
 
@@ -990,8 +1038,8 @@ impl<'a> Core<'a> {
         if !self.covered(v, k, o.size, o.limit + taker_fee(v, o.limit, o.fee_mult), o.sell) {
             return;
         }
-        let now = self.now;
-        self.used[v][k].retain(|x| now - x.2 < o.deplete_ms);
+        let (now, until) = (self.now, self.now + o.deplete_ms);
+        self.used[v][k].retain(|x| now < x.2);
         let (px, sz) = self.f.side(v, 1 - k, row);
         let (mut left, mut cost, mut fees) = (o.size, 0.0, 0.0);
         for (&bid, &shown) in px.iter().zip(sz) {
@@ -1006,7 +1054,7 @@ impl<'a> Core<'a> {
                 break;
             }
             let key = price_key(ask);
-            let f = mn(left, shown * o.depth_frac - self.used_at(v, k, key, o.deplete_ms));
+            let f = mn(left, shown * o.depth_frac - self.used_at(v, k, key));
             if f <= EPS {
                 continue;
             }
@@ -1014,8 +1062,8 @@ impl<'a> Core<'a> {
             fees += f * taker_fee(v, ask, o.fee_mult);
             left -= f;
             match self.used[v][k].iter_mut().find(|x| x.0 == key) {
-                Some(x) => (x.1, x.2) = (x.1 + f, now),
-                None => self.used[v][k].push((key, f, now)),
+                Some(x) => (x.1, x.2) = (x.1 + f, until),
+                None => self.used[v][k].push((key, f, until)),
             }
         }
         let f = o.size - left;
@@ -1058,7 +1106,7 @@ impl<'a> Core<'a> {
                 self.rest[v][k] = false;
                 if self.p.resched_after_cancel[v] {
                     self.due[v] |= self.p.replace_ms[v] == 0;
-                    self.sched(v, self.now + self.p.replace_ms[v]);
+                    self.wake(v, self.now + self.p.replace_ms[v]);
                 }
             }
             What::Take { wire } => {
@@ -1090,7 +1138,7 @@ impl<'a> Core<'a> {
         }
         let rests = self.rest[v][k];
         if self.p.relay_rest[v] && rests != rested {
-            let t = self.now + self.sync_lag();
+            let t = self.sync_at(v);
             self.push(t, v, k, What::PeerRest { on: rests });
         }
     }
@@ -1226,6 +1274,43 @@ impl<'a> Core<'a> {
             }
         }
     }
+}
+
+/// What the desk of venue `v` knows of its own venue; pairs are `[YES bid, NO bid]`.
+macro_rules! own {
+    ($($(#[$doc:meta])* $name:ident: $ty:ty),* $(,)?) => {
+        impl Core<'_> {$(
+            $(#[$doc])*
+            #[inline]
+            pub fn $name(&self, v: usize) -> $ty {
+                self.$name[self.own(v)]
+            }
+        )*}
+    };
+}
+
+own! {
+    /// a quote rests
+    rest: [bool; 2],
+    /// the resting quote is a sale
+    rest_is_sell: [bool; 2],
+    /// a quote or a cancel is on its way
+    infl: [bool; 2],
+    /// the resting quote: price, size left, size it was posted with
+    b: [f64; 2],
+    s: [f64; 2],
+    q0: [f64; 2],
+    /// shares held and what they cost
+    pos: [f64; 2],
+    cost: [f64; 2],
+    /// no quoting on this side before this time
+    hold: [i64; 2],
+    /// round trips: their moving average, and orders on their way
+    lat_ewma: f64,
+    in_flight: i64,
+    /// a taker order is on its way; signed YES shares of all of them
+    taker_infl: [bool; 2],
+    taker_pend_yes: f64,
 }
 
 fn price_key(px: f64) -> i64 {

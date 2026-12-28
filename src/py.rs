@@ -3,20 +3,21 @@
 //! cost a callback each.
 //!
 //! Protocol (buffers owned by the caller, passed as arrays):
-//!   `view`   what the desk knows, refreshed before every decision callback; the `hold` block is read back afterwards
+//!   `view`   what the deciding desk knows, refreshed before every decision callback; the `hold` pair is read back
+//!            afterwards
 //!   `act`    the side's answer: `[code, px, size]`, code 0 keep, 1 cancel (must go), 2 cancel (re-price), 3 place,
 //!            4 place a sale
-//!   `wakes`  decisions the strategy asks for: `[n, v1, t1, v2, t2, ...]`
+//!   `wakes`  further decisions the desk asks for: `[n, t1, t2, ...]`
 
 use crate::args::{Args, Callback, Res};
 use crate::engine::*;
 
 const MAX_WAKES: usize = 8;
-/// blocks of 4 = `[venue][side]`: rest, infl, b, s, q0, pos, cost, hold, rest_seen; then pairs per venue: net_seen,
-/// row, lat_ewma, ring_max, in_flight; then bud_tok
-const N_VIEW: usize = 47;
-const VW_HOLD: usize = 28;
-const VW_PAIRS: usize = 36;
+/// Pairs `[side]` of the desk's own venue: rest, infl, b, s, q0, pos, cost, hold; the other venue's resting flags as
+/// told; the latest book row of each venue the site has (NaN: none yet); then the other venue's net as told, lat_ewma,
+/// ring_max, in_flight, bud_tok (infinite on venue 1, which has no order budget).
+const N_VIEW: usize = 25;
+const VW_HOLD: usize = 14;
 
 struct Py {
     /// `(what, v, k, t, x)`: what 0 = begin, 1 = side, 2 = on_net (`v` = from, `x` = signed YES shares)
@@ -34,38 +35,25 @@ impl Py {
             return false;
         }
         let w = std::slice::from_raw_parts_mut(self.view, N_VIEW);
-        for vv in 0..2 {
-            for kk in 0..2 {
-                let block = [
-                    c.rest[vv][kk] as i64 as f64, c.infl[vv][kk] as i64 as f64, c.b[vv][kk], c.s[vv][kk], c.q0[vv][kk],
-                    c.pos[vv][kk], c.cost[vv][kk], c.hold[vv][kk] as f64, c.rest_seen[vv][kk] as i64 as f64,
-                ];
-                for (j, x) in block.into_iter().enumerate() {
-                    w[4 * j + vv * 2 + kk] = x;
-                }
-            }
-            let pairs = [
-                c.net_seen[vv], c.row(vv).map_or(-1.0, |r| r as f64), c.lat_ewma[vv], c.ring_max(vv),
-                c.in_flight[vv] as f64,
-            ];
-            for (j, x) in pairs.into_iter().enumerate() {
-                w[VW_PAIRS + 2 * j + vv] = x;
-            }
-        }
-        w[N_VIEW - 1] = c.bud_tok;
+        let flags = |x: [bool; 2]| x.map(|on| on as i64 as f64);
+        let pairs = [
+            flags(c.rest(v)), flags(c.infl(v)), c.b(v), c.s(v), c.q0(v), c.pos(v), c.cost(v), c.hold(v).map(|t| t as f64),
+            flags(c.rest_seen(1 - v)), [0, 1].map(|u| c.row(u).map_or(f64::NAN, |r| r as f64)),
+        ];
+        w[..20].copy_from_slice(pairs.as_flattened());
+        let budget = if v == 0 { c.bud_tok() } else { f64::INFINITY };
+        w[20..].copy_from_slice(&[c.net_seen(1 - v), c.lat_ewma(v), c.ring_max(v), c.in_flight(v) as f64, budget]);
         *self.wakes = 0.0;
         if (self.cb)(what, v as i64, k as i64, t, 0.0) != 0 {
             self.failed = true;
             return false;
         }
-        for vv in 0..2 {
-            for kk in 0..2 {
-                c.hold[vv][kk] = w[VW_HOLD + vv * 2 + kk] as i64;
-            }
+        for kk in 0..2 {
+            c.set_hold(v, kk, w[VW_HOLD + kk] as i64);
         }
-        let wk = std::slice::from_raw_parts(self.wakes, 1 + 2 * MAX_WAKES);
-        for j in 0..(wk[0] as usize).min(MAX_WAKES) {
-            c.sched((wk[1 + 2 * j] as usize).min(1), wk[2 + 2 * j] as i64);
+        let wk = std::slice::from_raw_parts(self.wakes, 1 + MAX_WAKES);
+        for &at in &wk[1..1 + (wk[0] as usize).min(MAX_WAKES)] {
+            c.sched(v, at as i64);
         }
         true
     }
@@ -107,8 +95,8 @@ pub fn run(a: &Args) -> Res<()> {
     let (view, n_view) = a.out_f64("view")?;
     let (act, n_act) = a.out_f64("act")?;
     let (wakes, n_wakes) = a.out_f64("wakes")?;
-    if n_view != N_VIEW || n_act < 3 || n_wakes < 1 + 2 * MAX_WAKES {
-        return Err(format!("`view` ({N_VIEW}), `act` (3) and `wakes` ({}) buffers needed", 1 + 2 * MAX_WAKES));
+    if n_view != N_VIEW || n_act < 3 || n_wakes < 1 + MAX_WAKES {
+        return Err(format!("`view` ({N_VIEW}), `act` (3) and `wakes` ({}) buffers needed", 1 + MAX_WAKES));
     }
     let mut s = Py { cb, view, act, wakes, failed: false };
     let stats = run_engine(a, &mut s)?;

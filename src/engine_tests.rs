@@ -21,6 +21,8 @@ struct Out {
     fills: [Vec<Fill>; 2],
     trace: Vec<[f64; 6]>,
     stat: Stats,
+    /// orders, cancels and taker orders answered, per venue
+    sent: [usize; 2],
 }
 
 /// Bids 0.48 / asks 0.52 on venue 0, 0.49 / 0.51 on venue 1, 100 shares a level; round trips 100 ms, own window.
@@ -111,7 +113,8 @@ impl Round {
         let mut c = Core::new(Feed::from_args(&a).unwrap(), Wire::from_args(&a, &p).unwrap(), p);
         c.trace = Some(Vec::new());
         c.run(s, [&[], &[]]);
-        Out { fills: std::mem::take(&mut c.fills), trace: c.trace.take().unwrap(), stat: c.stat }
+        let sent = [c.lats[0].len(), c.lats[1].len()];
+        Out { fills: std::mem::take(&mut c.fills), trace: c.trace.take().unwrap(), stat: c.stat, sent }
     }
 }
 
@@ -208,16 +211,20 @@ fn everything(c: &Core, v: usize, t: i64) -> u64 {
             }
             mix(&mut h, c.row_at(u, t - 3_000).map_or(0, |r| r as u64 + 1));
         }
-        for k in 0..2 {
-            for x in [c.pos[u][k], c.cost[u][k], c.b[v][k], c.s[v][k], c.free_shares(v, k)] {
-                mix(&mut h, x.to_bits());
-            }
-            mix(&mut h, c.rest[v][k] as u64 + 2 * c.infl[v][k] as u64 + 4 * c.rest_seen[1 - v][k] as u64);
-        }
     }
-    for x in [c.net_seen[1 - v], c.lat_ewma[v], c.bud_tok, c.free_cash(v), c.fair().map_or(-1.0, |f| f.0)] {
+    for k in 0..2 {
+        for x in [c.pos(v)[k], c.cost(v)[k], c.b(v)[k], c.s(v)[k], c.q0(v)[k], c.free_shares(v, k)] {
+            mix(&mut h, x.to_bits());
+        }
+        let flags = [c.rest(v)[k], c.rest_is_sell(v)[k], c.infl(v)[k], c.taker_infl(v)[k], c.rest_seen(1 - v)[k]];
+        mix(&mut h, flags.iter().fold(0, |m, &on| 2 * m + on as u64));
+    }
+    let budget = if v == 0 { c.bud_tok() } else { 0.0 };
+    let known = [c.net_seen(1 - v), c.lat_ewma(v), c.ring_max(v), c.taker_pend_yes(v), budget, c.free_cash(v), c.spent(v)];
+    for x in known.into_iter().chain(c.fair().map(|f| f.0)) {
         mix(&mut h, x.to_bits());
     }
+    mix(&mut h, c.in_flight(v) as u64);
     h
 }
 
@@ -232,7 +239,7 @@ fn nosy() -> impl Strategy {
             let limit = rnd(1.01 - tops[1 - k], 1e4);
             c.take(v, k, taker(limit, size));
         }
-        if c.rest[v][k] {
+        if c.rest(v)[k] {
             return if a < 6 { Action::Cancel { must_go: a < 3 } } else { Action::Keep };
         }
         let px = rnd(tops[k] - (h >> 20 & 1) as f64 * 0.01, 1e4);
@@ -334,7 +341,8 @@ fn wallets_and_shares_never_go_below_zero() {
             sales += matches!(act, Action::PlaceSell { .. }) as i32;
             act
         }));
-        assert!(sales > 0 && out.stat.bad_actions == 0);
+        let sold: i64 = out.stat.sell_fills.iter().sum();
+        assert!(sales > 0 && sold > 0 && out.stat.bad_actions == 0, "seed {seed}: {sales} sales sent, {sold} filled");
     }
 }
 
@@ -402,16 +410,23 @@ fn a_taker_meets_the_book_after_trip_and_hold() {
 
 #[test]
 fn what_we_took_is_gone() {
-    let mut at = vec![9_000, 3_000, 2_000];
-    let out = still().run(&mut By(|c: &mut Core, v, k, t| {
-        at.iter().for_each(|&x| c.sched(1, x));
-        if (v, k) == (1, 0) && at.last() == Some(&t) {
-            at.pop();
-            c.take(1, 0, Taker { deplete_ms: 5_000, ..taker(0.51, 80.0) });
-        }
-        Action::Keep
-    }));
-    assert_eq!(out.fills[1].iter().map(|x| x.size).collect::<Vec<_>>(), [80.0, 20.0, 80.0]);
+    // 100 shares are shown at 0.51; `takes`: when, and for how long the order's shares count as gone
+    let go = |takes: &[(i64, i64)]| {
+        let mut left = takes.to_vec();
+        let out = still().run(&mut By(|c: &mut Core, v, k, t| {
+            if v == 1 {
+                left.iter().for_each(|x| c.sched(1, x.0));
+            }
+            if (v, k) == (1, 0) && left.first().map(|x| x.0) == Some(t) {
+                c.take(1, 0, Taker { deplete_ms: left.remove(0).1, ..taker(0.51, 80.0) });
+            }
+            Action::Keep
+        }));
+        out.fills[1].iter().map(|x| x.size).collect::<Vec<_>>()
+    };
+    assert_eq!(go(&[(2_000, 5_000), (3_000, 5_000), (9_000, 5_000)]), [80.0, 20.0, 80.0]);
+    // a later order with a short memory does not bring back what an earlier one took
+    assert_eq!(go(&[(2_000, 20_000), (9_000, 1_000)]), [80.0, 20.0]);
 }
 
 #[test]
@@ -421,10 +436,10 @@ fn news_of_a_fill_takes_its_time() {
     let mut first = [i64::MAX; 2];
     let mut quote = one_quote(0, 0, 0.48, 10.0);
     r.run(&mut By(|c: &mut Core, v, k, t| {
-        if v == 0 && c.pos[0][0] > 0.0 {
+        if v == 0 && c.pos(0)[0] > 0.0 {
             first[0] = first[0].min(t);
         }
-        if v == 1 && c.net_seen[0] > 0.0 {
+        if v == 1 && c.net_seen(0) > 0.0 {
             first[1] = first[1].min(t);
         }
         c.sched(v, t + 1);
@@ -439,7 +454,66 @@ fn the_order_budget_holds() {
         let (_, r) = stormy(seed);
         let r = r.with(&[("bud_rate", 0.002), ("bud_cap", 4.0), ("bud_floor", 0.0)]);
         let out = r.run(&mut nosy());
-        let sent = out.stat.joins[0] + out.stat.rejects[0] + out.stat.taker_att[0];
-        assert!(sent as f64 <= 4.0 + 0.002 * 49_000.0 && out.stat.budget_waits > 0);
+        // a cancel that must go goes without a token, and so do the two at the end of the window; the rest is paid for
+        let free = out.trace.iter().filter(|x| x[1] == 0.0 && x[3] == 1.0).count() + 2;
+        let (paid, most) = (out.sent[0] as f64 - free as f64, 4.0 + 0.002 * 49_000.0);
+        assert!(paid <= most && out.stat.budget_waits > 0, "seed {seed}: {paid} orders on a budget of {most}");
+        assert!(out.trace.iter().any(|x| x[1] == 0.0 && x[3] == 2.0), "seed {seed}: no re-price to count");
     }
+}
+
+#[test]
+#[should_panic(expected = "the desk of venue 0 asked for venue 1's own state")]
+fn a_desk_has_no_way_to_the_other_venues_state() {
+    still().run(&mut By(|c: &mut Core, v, _, _| {
+        c.pos(1 - v);
+        Action::Keep
+    }));
+}
+
+#[test]
+#[should_panic(expected = "the desk of venue 0 asked what the other site has heard of its venue")]
+fn a_desk_has_no_way_to_what_the_other_site_knows() {
+    still().run(&mut By(|c: &mut Core, v, _, _| {
+        c.net_seen(v);
+        Action::Keep
+    }));
+}
+
+#[test]
+#[should_panic(expected = "the desk of venue 0 asked for venue 1's own state")]
+fn a_desk_cannot_wake_the_other_one() {
+    still().run(&mut By(|c: &mut Core, v, _, t| {
+        c.sched(1 - v, t + 1);
+        Action::Keep
+    }));
+}
+
+#[test]
+fn news_between_the_sites_keeps_its_order() {
+    // venue 0's quote rests from 1040 and is gone at 1340; word of its coming is slow on the wire, of its going fast
+    let mut r = still().with(&[("lat_heavy", 1.0), ("pf_relay_rest", 1.0), ("sync_jit", 400.0)]);
+    r.u = std::array::from_fn(|_| vec![0.0; LAT_SLOTS]);
+    r.u[2][0] = 0.9;
+    let mut heard = Vec::new();
+    r.run(&mut By(|c: &mut Core, v, k, t| {
+        if v == 1 {
+            c.sched(1, t + 100);
+            heard.push((t, c.rest_seen(0)[0]));
+            return Action::Keep;
+        }
+        c.sched(0, 1_300);
+        match (k, t) {
+            (0, 1_000) => Action::Place { px: 0.48, size: 20.0 },
+            (0, 1_300) => Action::Cancel { must_go: true },
+            _ => Action::Keep,
+        }
+    }));
+    assert!(heard.len() > 100 && !heard.last().unwrap().1, "the other site still takes the quote to rest");
+}
+
+#[test]
+#[should_panic(expected = "must be at least 1 ms")]
+fn an_order_cannot_be_answered_in_no_time() {
+    still().with(&[("pf_scalar", 0.0)]).run(&mut one_quote(0, 0, 0.48, 20.0));
 }
