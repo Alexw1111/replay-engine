@@ -1,20 +1,22 @@
-//! A strategy that lives on the caller's side (Python): the engine calls back once per venue decision, per side
-//! and per cross-venue fill. For prototypes: the venue mechanics are exactly the ones a Rust strategy gets, the
-//! decisions cost a callback each.
+//! A strategy that lives on the caller's side (Python): the engine calls back once per venue decision, per side and
+//! per cross-venue fill. For prototypes: the venue mechanics are exactly the ones a Rust strategy gets, the decisions
+//! cost a callback each.
 //!
 //! Protocol (buffers owned by the caller, passed as arrays):
-//!   `view`   engine state, refreshed before every callback; the `hold` block is read back afterwards
-//!   `act`    the side's answer: `[code, px, size]`, code 0 keep, 1 cancel (must go), 2 cancel (re-price), 3 place
-//!   `wakes`  decisions the strategy asks for: `[n, v1, t1, v2, t2, ...]`, scheduled in order
+//!   `view`   what the desk knows, refreshed before every decision callback; the `hold` block is read back afterwards
+//!   `act`    the side's answer: `[code, px, size]`, code 0 keep, 1 cancel (must go), 2 cancel (re-price), 3 place,
+//!            4 place a sale
+//!   `wakes`  decisions the strategy asks for: `[n, v1, t1, v2, t2, ...]`
 
 use crate::args::{Args, Callback, Res};
 use crate::engine::*;
 
-pub const N_VIEW: usize = 53;
 const MAX_WAKES: usize = 8;
-// view blocks of 4 = [venue][side]: rest, infl, b, s, a, q0, pos, cost, hold, rest_seen; then pairs per venue
-const VW_HOLD: usize = 32;
-const VW_SPENT: usize = 40;
+/// blocks of 4 = `[venue][side]`: rest, infl, b, s, q0, pos, cost, hold, rest_seen; then pairs per venue: net_seen,
+/// row, lat_ewma, ring_max, in_flight; then bud_tok
+const N_VIEW: usize = 47;
+const VW_HOLD: usize = 28;
+const VW_PAIRS: usize = 36;
 
 struct Py {
     /// `(what, v, k, t, x)`: what 0 = begin, 1 = side, 2 = on_net (`v` = from, `x` = signed YES shares)
@@ -27,35 +29,32 @@ struct Py {
 
 impl Py {
     /// Refresh the view, call back, take the holds and the wake-ups. False once the strategy has raised.
-    unsafe fn call(&mut self, c: &mut Core, what: i64, v: usize, k: usize, t: i64, x: f64) -> bool {
+    unsafe fn decide(&mut self, c: &mut Core, what: i64, v: usize, k: usize, t: i64) -> bool {
         if self.failed {
             return false;
         }
         let w = std::slice::from_raw_parts_mut(self.view, N_VIEW);
         for vv in 0..2 {
             for kk in 0..2 {
-                let o = vv * 2 + kk;
-                w[o] = c.rest[vv][kk] as i64 as f64;
-                w[4 + o] = c.infl[vv][kk] as i64 as f64;
-                w[8 + o] = c.b[vv][kk];
-                w[12 + o] = c.s[vv][kk];
-                w[16 + o] = c.a[vv][kk];
-                w[20 + o] = c.q0[vv][kk];
-                w[24 + o] = c.pos[vv][kk];
-                w[28 + o] = c.cost[vv][kk];
-                w[VW_HOLD + o] = c.hold[vv][kk] as f64;
-                w[36 + o] = c.rest_seen[vv][kk] as i64 as f64;
+                let block = [
+                    c.rest[vv][kk] as i64 as f64, c.infl[vv][kk] as i64 as f64, c.b[vv][kk], c.s[vv][kk], c.q0[vv][kk],
+                    c.pos[vv][kk], c.cost[vv][kk], c.hold[vv][kk] as f64, c.rest_seen[vv][kk] as i64 as f64,
+                ];
+                for (j, x) in block.into_iter().enumerate() {
+                    w[4 * j + vv * 2 + kk] = x;
+                }
             }
-            w[VW_SPENT + vv] = c.spent[vv];
-            w[42 + vv] = c.net_seen[vv];
-            w[44 + vv] = c.cur[vv] as f64;
-            w[46 + vv] = c.lat_ewma[vv];
-            w[48 + vv] = c.ring_max(vv);
-            w[50 + vv] = c.in_flight[vv] as f64;
+            let pairs = [
+                c.net_seen[vv], c.row(vv).map_or(-1.0, |r| r as f64), c.lat_ewma[vv], c.ring_max(vv),
+                c.in_flight[vv] as f64,
+            ];
+            for (j, x) in pairs.into_iter().enumerate() {
+                w[VW_PAIRS + 2 * j + vv] = x;
+            }
         }
-        w[52] = c.bud_tok;
+        w[N_VIEW - 1] = c.bud_tok;
         *self.wakes = 0.0;
-        if (self.cb)(what, v as i64, k as i64, t, x) != 0 {
+        if (self.cb)(what, v as i64, k as i64, t, 0.0) != 0 {
             self.failed = true;
             return false;
         }
@@ -74,34 +73,36 @@ impl Py {
 
 impl Strategy for Py {
     fn begin(&mut self, c: &mut Core, v: usize, t: i64) {
-        unsafe {
-            self.call(c, 0, v, 0, t, 0.0);
-        }
+        // SAFETY: `run` checked the buffers' sizes
+        unsafe { self.decide(c, 0, v, 0, t) };
     }
 
     fn side(&mut self, c: &mut Core, v: usize, k: usize, t: i64) -> Action {
-        unsafe {
-            if !self.call(c, 1, v, k, t, 0.0) {
+        // SAFETY: as above
+        let a = unsafe {
+            if !self.decide(c, 1, v, k, t) {
                 return Action::Keep;
             }
-            let a = std::slice::from_raw_parts(self.act, 3);
-            match a[0] as i64 {
-                1 => Action::Cancel { must_go: true },
-                2 => Action::Cancel { must_go: false },
-                3 => Action::Place { px: a[1], size: a[2] },
-                _ => Action::Keep,
-            }
+            std::slice::from_raw_parts(self.act, 3)
+        };
+        match a[0] as i64 {
+            1 => Action::Cancel { must_go: true },
+            2 => Action::Cancel { must_go: false },
+            3 => Action::Place { px: a[1], size: a[2] },
+            4 => Action::PlaceSell { px: a[1], size: a[2] },
+            _ => Action::Keep,
         }
     }
 
-    fn on_net(&mut self, c: &mut Core, from: usize, delta: f64) {
-        unsafe {
-            self.call(c, 2, from, 0, 0, delta);
+    fn on_net(&mut self, from: usize, delta: f64) {
+        // SAFETY: the callback touches no buffer of ours
+        if !self.failed && unsafe { (self.cb)(2, from as i64, 0, 0, delta) } != 0 {
+            self.failed = true;
         }
     }
 }
 
-pub unsafe fn run(a: &Args) -> Res<()> {
+pub fn run(a: &Args) -> Res<()> {
     let cb = a.callback.ok_or("no strategy callback")?;
     let (view, n_view) = a.out_f64("view")?;
     let (act, n_act) = a.out_f64("act")?;
@@ -110,9 +111,8 @@ pub unsafe fn run(a: &Args) -> Res<()> {
         return Err(format!("`view` ({N_VIEW}), `act` (3) and `wakes` ({}) buffers needed", 1 + 2 * MAX_WAKES));
     }
     let mut s = Py { cb, view, act, wakes, failed: false };
-    let g = run_engine(a, &mut s)?;
-    let stats: Vec<(&str, f64)> = ENGINE_STATS.iter().copied().zip(g).collect();
-    a.put_stats(&stats, &ENGINE_FLOAT_STATS)?;
+    let stats = run_engine(a, &mut s)?;
+    a.put_stats(&stats.rows())?;
     if s.failed {
         return Err("the strategy raised".into());
     }

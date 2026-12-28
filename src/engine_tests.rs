@@ -1,0 +1,445 @@
+//! What the engine promises, on small rounds: nothing from the future, and fills no better than a venue would give.
+
+use super::*;
+use crate::args::{Call, KIND_F64, KIND_I64};
+
+const LV: usize = 3;
+const SEE: [[i64; 2]; 2] = [[66, 160], [206, 20]];
+
+/// `book`: time, best YES and NO bid (the other levels a cent apart below), size of every level.
+/// `prints`: time, side whose bids they hit, price, size.
+#[derive(Clone)]
+struct Round {
+    p: Vec<(&'static str, f64)>,
+    book: [Vec<(i64, [f64; 2], f64)>; 2],
+    prints: [Vec<(i64, i64, f64, f64)>; 2],
+    moves: Vec<(i64, f64)>,
+    u: [Vec<f64>; 3],
+}
+
+struct Out {
+    fills: [Vec<Fill>; 2],
+    trace: Vec<[f64; 6]>,
+    stat: Stats,
+}
+
+/// Bids 0.48 / asks 0.52 on venue 0, 0.49 / 0.51 on venue 1, 100 shares a level; round trips 100 ms, own window.
+fn still() -> Round {
+    let mut p = vec![
+        ("tick", 0.01), ("min_size", 1.0), ("max_fair_spr", 0.06), ("mid_lo", 0.05), ("lo_t", 1_000.0), ("hi_t", 50_000.0),
+        ("use_pf", 1.0), ("use_pm", 1.0), ("pf_local_see", SEE[0][0] as f64), ("pm_see", SEE[0][1] as f64),
+        ("pf_see", SEE[1][0] as f64), ("pm_local_see", SEE[1][1] as f64), ("pf_scalar", 100.0), ("pm_scalar", 100.0),
+        ("sync_scalar", 180.0), ("t_ref", 1_000.0), ("pf_q_cut", 1.0), ("pm_q_cut", 1.0), ("pf_base", 20.0),
+        ("pm_scale", 1.0), ("sync_base", 100.0), ("sync_jit", 40.0), ("q_sh", 0.01), ("bn_sh", 0.01), ("mv_bp", 2.0),
+        ("bud_rate", 0.002), ("bud_cap", 4.0),
+    ];
+    for name in [
+        "pf_taker_hold", "pm_taker_hold", "pf_replace_ms", "pm_replace_ms", "pf_resched", "pm_resched", "pf_relay_rest",
+        "pm_relay_rest", "pf_bound", "pf_cash", "pm_cash", "pf_settle_ms", "pm_settle_ms", "use_bud", "bud_floor",
+        "bud_batch", "lat_heavy", "hol", "pf_c_hedge", "pm_c_hedge", "use_mv",
+    ] {
+        p.push((name, 0.0));
+    }
+    Round {
+        p,
+        book: [vec![(0, [0.48, 0.48], 100.0)], vec![(0, [0.49, 0.49], 100.0)]],
+        prints: Default::default(),
+        moves: Vec::new(),
+        u: Default::default(),
+    }
+}
+
+impl Round {
+    fn with(mut self, what: &[(&'static str, f64)]) -> Self {
+        for &(name, x) in what {
+            self.p.iter_mut().find(|q| q.0 == name).unwrap().1 = x;
+        }
+        self
+    }
+
+    fn run(&self, s: &mut impl Strategy) -> Out {
+        let mut f: Vec<(String, Vec<f64>)> = Vec::new();
+        let mut i: Vec<(String, Vec<i64>)> = Vec::new();
+        let prints = [["pf_pt", "pf_pk", "pf_pxp", "pf_pq"], ["pm_tt", "pm_tk", "pm_tpx", "pm_tsz"]];
+        for (v, pre) in ["pf", "pm"].into_iter().enumerate() {
+            let (rows, pr, names) = (&self.book[v], &self.prints[v], prints[v]);
+            i.push((format!("{pre}_t"), rows.iter().map(|r| r.0).collect()));
+            for k in 0..2 {
+                let px = |r: &(i64, [f64; 2], f64)| [0.0, 0.01, 0.02].map(|d| rnd(r.1[k] - d, 1e4));
+                f.push((format!("{pre}_px{k}"), rows.iter().flat_map(px).collect()));
+                f.push((format!("{pre}_sz{k}"), rows.iter().flat_map(|r| [r.2; LV]).collect()));
+            }
+            i.push((names[0].into(), pr.iter().map(|x| x.0).collect()));
+            i.push((names[1].into(), pr.iter().map(|x| x.1).collect()));
+            f.push((names[2].into(), pr.iter().map(|x| x.2).collect()));
+            f.push((names[3].into(), pr.iter().map(|x| x.3).collect()));
+        }
+        f.push(("fyes".into(), self.book[1].iter().map(|r| rnd(0.5 * (r.1[0] + 1.0 - r.1[1]), 1e6)).collect()));
+        f.push(("fspr".into(), self.book[1].iter().map(|r| rnd(1.0 - r.1[0] - r.1[1], 1e6)).collect()));
+        i.push(("mv_t".into(), self.moves.iter().map(|m| m.0).collect()));
+        f.push(("mv_sig".into(), self.moves.iter().map(|m| m.1).collect()));
+        for (name, u) in ["u_pf", "u_pm", "u_sy"].into_iter().zip(&self.u) {
+            f.push((name.into(), u.clone()));
+        }
+        f.push(("lat_q".into(), vec![0.0, 0.5, 0.9, 1.0]));
+        f.push(("lat_ms".into(), vec![20.0, 40.0, 200.0, 900.0]));
+
+        let params = self.p.iter().map(|q| q.0).collect::<Vec<_>>().join("\n");
+        let vals: Vec<f64> = self.p.iter().map(|q| q.1).collect();
+        let arrays = f.iter().map(|x| x.0.as_str()).chain(i.iter().map(|x| x.0.as_str())).collect::<Vec<_>>().join("\n");
+        let ptrs: Vec<_> = f.iter().map(|x| x.1.as_ptr() as *mut _).chain(i.iter().map(|x| x.1.as_ptr() as *mut _)).collect();
+        let lens: Vec<i64> = f.iter().map(|x| x.1.len() as i64).chain(i.iter().map(|x| x.1.len() as i64)).collect();
+        let kinds: Vec<i64> = f.iter().map(|_| KIND_F64).chain(i.iter().map(|_| KIND_I64)).collect();
+        let call = Call {
+            n_params: vals.len() as i64,
+            param_names: params.as_ptr(),
+            param_names_len: params.len() as i64,
+            param_vals: vals.as_ptr(),
+            n_arrays: ptrs.len() as i64,
+            array_names: arrays.as_ptr(),
+            array_names_len: arrays.len() as i64,
+            array_ptrs: ptrs.as_ptr(),
+            array_lens: lens.as_ptr(),
+            array_kinds: kinds.as_ptr(),
+            callback: None,
+            err: std::ptr::null_mut(),
+            err_cap: 0,
+        };
+        // SAFETY: every pointer is into a vector that lives until the end of this function
+        let a = unsafe { Args::new(&call) }.unwrap();
+        let p = EP::from_args(&a).unwrap();
+        let mut c = Core::new(Feed::from_args(&a).unwrap(), Wire::from_args(&a, &p).unwrap(), p);
+        c.trace = Some(Vec::new());
+        c.run(s, [&[], &[]]);
+        Out { fills: std::mem::take(&mut c.fills), trace: c.trace.take().unwrap(), stat: c.stat }
+    }
+}
+
+/// A strategy given as a function `(core, venue, side, now)`.
+struct By<F>(F);
+
+impl<F: FnMut(&mut Core, usize, usize, i64) -> Action> Strategy for By<F> {
+    fn begin(&mut self, _: &mut Core, _: usize, _: i64) {}
+    fn side(&mut self, c: &mut Core, v: usize, k: usize, t: i64) -> Action {
+        (self.0)(c, v, k, t)
+    }
+}
+
+/// Quotes `size` at `px` once on `(venue, side)` and leaves it there.
+fn one_quote(venue: usize, side: usize, px: f64, size: f64) -> impl Strategy {
+    let mut sent = false;
+    By(move |_: &mut Core, v, k, _| {
+        if (v, k) != (venue, side) || std::mem::replace(&mut sent, true) {
+            return Action::Keep;
+        }
+        Action::Place { px, size }
+    })
+}
+
+fn taker(limit: f64, size: f64) -> Taker {
+    Taker { limit, size, tag: HOW_TAKER_ARB, fee_mult: 1.0, depth_frac: 1.0, deplete_ms: 15_000, sell: false }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        (self.next() >> 11) % n
+    }
+    fn unit(&mut self) -> f64 {
+        self.below(1 << 40) as f64 / (1u64 << 40) as f64
+    }
+
+    /// Replaces everything after `cut[v]` in venue `v`'s book, and after `cut[0].max(cut[1])` elsewhere, from the very
+    /// next millisecond on.
+    fn future(&mut self, r: &mut Round, cut: [i64; 2]) {
+        let last = cut[0].max(cut[1]);
+        for v in 0..2 {
+            r.book[v].retain(|x| x.0 <= cut[v]);
+            let (mut t, mut mid) = (cut[v] + 1, 30 + self.below(40) as i64);
+            while t < 60_000 {
+                mid = (mid + self.below(3) as i64 - 1).clamp(10, 90);
+                let half = 1 + self.below(2) as i64;
+                r.book[v].push((t, [(mid - half) as f64 / 100.0, (100 - mid - half) as f64 / 100.0], 5.0 + self.below(60) as f64));
+                t += 1 + self.below(400) as i64;
+            }
+            r.prints[v].retain(|x| x.0 <= last);
+            let mut t = last + 1;
+            while t < 60_000 {
+                // around the best bid of the moment
+                let (k, row) = (self.below(2) as usize, r.book[v].partition_point(|x| x.0 <= t).max(1) - 1);
+                let px = rnd(r.book[v][row].1[k] + 0.01 - 0.01 * self.below(4) as f64, 1e4);
+                r.prints[v].push((t, k as i64, px, 1.0 + self.below(120) as f64));
+                t += 1 + self.below(300) as i64;
+            }
+        }
+        r.moves.retain(|x| x.0 <= last);
+        r.moves.extend((last + 1..60_000).step_by(100).map(|t| (t, self.unit() * 8.0 - 4.0)));
+        for u in &mut r.u {
+            let first = if u.is_empty() { 0 } else { ((last - 1_000).div_euclid(SLOT_MS) + 1).max(0) as usize };
+            u.resize(LAT_SLOTS, 0.0);
+            // the draws behind second cancels are read `HEDGE_SLOTS` further on
+            for i in (first..HEDGE_SLOTS as usize).chain(first + HEDGE_SLOTS as usize..LAT_SLOTS) {
+                u[i] = self.unit();
+            }
+        }
+    }
+}
+
+fn mix(h: &mut u64, x: u64) {
+    *h = (*h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+}
+
+/// A number that changes with anything the deciding desk can read.
+fn everything(c: &Core, v: usize, t: i64) -> u64 {
+    let mut h = t as u64;
+    for u in 0..2 {
+        if let Some(row) = c.row(u) {
+            mix(&mut h, c.row_time(u, row) as u64);
+            for k in 0..2 {
+                let (px, sz) = c.bids(u, k, row);
+                px.iter().chain(sz).for_each(|x| mix(&mut h, x.to_bits()));
+            }
+            mix(&mut h, c.row_at(u, t - 3_000).map_or(0, |r| r as u64 + 1));
+        }
+        for k in 0..2 {
+            for x in [c.pos[u][k], c.cost[u][k], c.b[v][k], c.s[v][k], c.free_shares(v, k)] {
+                mix(&mut h, x.to_bits());
+            }
+            mix(&mut h, c.rest[v][k] as u64 + 2 * c.infl[v][k] as u64 + 4 * c.rest_seen[1 - v][k] as u64);
+        }
+    }
+    for x in [c.net_seen[1 - v], c.lat_ewma[v], c.bud_tok, c.free_cash(v), c.fair().map_or(-1.0, |f| f.0)] {
+        mix(&mut h, x.to_bits());
+    }
+    h
+}
+
+/// A desk whose every move depends on everything it can read: any leak changes what it does.
+fn nosy() -> impl Strategy {
+    By(|c: &mut Core, v, k, t| {
+        let mut h = everything(c, v, t);
+        mix(&mut h, k as u64);
+        let (a, size) = (h % 16, 1.0 + (h >> 8 & 63) as f64);
+        let tops = c.row(v).map_or([0.0; 2], |r| c.tops(v, r));
+        if a == 0 {
+            let limit = rnd(1.01 - tops[1 - k], 1e4);
+            c.take(v, k, taker(limit, size));
+        }
+        if c.rest[v][k] {
+            return if a < 6 { Action::Cancel { must_go: a < 3 } } else { Action::Keep };
+        }
+        let px = rnd(tops[k] - (h >> 20 & 1) as f64 * 0.01, 1e4);
+        match a {
+            1..=9 if px >= 0.01 => Action::Place { px, size },
+            10..=12 if px >= 0.01 && c.free_shares(v, 1 - k) >= 1.0 => Action::PlaceSell { px, size: 1.0 },
+            _ => Action::Keep,
+        }
+    })
+}
+
+fn stormy(seed: u64) -> (Rng, Round) {
+    let mut g = Rng(seed * 7919 + 1);
+    let mut r = still().with(&[
+        ("lat_heavy", (seed % 2) as f64), ("use_mv", 1.0), ("pf_relay_rest", 1.0), ("pm_relay_rest", 1.0), ("pf_bound", 1.0),
+        ("pf_taker_hold", 470.0), ("pm_taker_hold", 150.0), ("pf_cash", 200.0), ("pm_cash", 150.0), ("pf_settle_ms", 2_000.0),
+        ("pm_settle_ms", 3_000.0), ("use_bud", 1.0), ("bud_rate", 0.01), ("bud_cap", 20.0), ("bud_floor", -10.0),
+        ("pf_c_hedge", 120.0), ("hol", 10.0), ("pf_resched", 1.0), ("pf_q_cut", 0.7),
+    ]);
+    g.future(&mut r, [0, 0]);
+    (g, r)
+}
+
+/// A moment to cut a round at: every other time one of the decisions, else any.
+fn moment(g: &mut Rng, decided: &[i64]) -> i64 {
+    if g.below(2) == 0 { decided[g.below(decided.len() as u64) as usize] } else { 2_000 + g.below(45_000) as i64 }
+}
+
+#[test]
+fn the_future_changes_nothing_before_it() {
+    let mut later_differs = 0;
+    for seed in 0..200 {
+        let (mut g, r) = stormy(seed);
+        // the desk's knowledge, what it did, and when everything under way will arrive
+        let log = |r: &Round| {
+            let (mut inner, mut log) = (nosy(), Vec::new());
+            let out = r.run(&mut By(|c: &mut Core, v, k, t| {
+                let known = everything(c, v, t);
+                let act = inner.side(c, v, k, t);
+                log.push((t, known, c.heap.iter().map(|e| e.0.t * (e.0.seq as i64 + 1)).sum::<i64>()));
+                act
+            }));
+            let fills = out.fills.map(|f| f.iter().map(|x| (x.t, x.k, x.px, x.size, x.how)).collect::<Vec<_>>());
+            (log, fills)
+        };
+        let whole = log(&r);
+        assert!(whole.1.iter().all(|f| f.len() > 20), "seed {seed}: too few fills to prove anything");
+        let cut = moment(&mut g, &whole.0.iter().map(|x| x.0).collect::<Vec<_>>());
+        let mut other = r.clone();
+        g.future(&mut other, [cut, cut]);
+        let other = log(&other);
+        let before = |(log, fills): &(Vec<(i64, u64, i64)>, [Vec<(i64, usize, f64, f64, i64)>; 2])| {
+            let fills = fills.clone().map(|f| f.into_iter().filter(|x| x.0 <= cut).collect::<Vec<_>>());
+            (log.iter().filter(|x| x.0 <= cut).copied().collect::<Vec<_>>(), fills)
+        };
+        assert!(before(&whole) == before(&other), "seed {seed}: data after {cut} changed what happened until then");
+        later_differs += (whole.0 != other.0) as i32;
+    }
+    assert!(later_differs > 190, "the data must matter once it is there");
+}
+
+#[test]
+fn a_desk_reads_only_what_has_reached_its_site() {
+    let watch = |r: &Round, site: usize| {
+        let mut saw = Vec::new();
+        r.run(&mut By(|c: &mut Core, v, k, t| {
+            if v == site && k == 0 {
+                saw.push((t, everything(c, v, t)));
+            }
+            Action::Keep
+        }));
+        saw
+    };
+    for seed in 0..200 {
+        let (mut g, r) = stormy(seed);
+        for site in 0..2 {
+            // each venue's book changes from the first millisecond that cannot have arrived
+            let (a, mut other) = (watch(&r, site), r.clone());
+            let now = moment(&mut g, &a.iter().map(|x| x.0).collect::<Vec<_>>());
+            g.future(&mut other, SEE[site].map(|lag| now - lag));
+            let b = watch(&other, site);
+            let until = |saw: &[(i64, u64)]| saw.iter().filter(|x| x.0 <= now).copied().collect::<Vec<_>>();
+            assert_eq!(until(&a), until(&b), "seed {seed}, site {site}, {now}");
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[test]
+fn wallets_and_shares_never_go_below_zero() {
+    for seed in 0..40 {
+        let (_, r) = stormy(seed);
+        let (mut inner, mut sales) = (nosy(), 0);
+        let out = r.run(&mut By(|c: &mut Core, v: usize, k: usize, t| {
+            let (cash, shares) = (c.cash[v] - c.unheard_usd[v], c.settled[v][1 - k] - c.unheard_sold[v][k]);
+            assert!(cash >= -1e-6 && shares >= -1e-6, "seed {seed}: {cash} USD, {shares} shares at {t}");
+            assert!(c.settled[v][k] <= c.pos[v][k] + 1e-6);
+            let act = inner.side(c, v, k, t);
+            sales += matches!(act, Action::PlaceSell { .. }) as i32;
+            act
+        }));
+        assert!(sales > 0 && out.stat.bad_actions == 0);
+    }
+}
+
+#[test]
+fn a_quote_waits_its_turn_and_keeps_its_remainder() {
+    // it rests from 1166 on behind 100 shares
+    let mut r = still().with(&[("pf_q_cut", 0.5)]);
+    r.prints[0] = vec![(2_000, 0, 0.48, 60.0), (3_000, 0, 0.48, 50.0), (4_000, 1, 0.40, 500.0), (5_000, 0, 0.49, 500.0), (6_000, 0, 0.47, 9.0)];
+    let f = r.run(&mut one_quote(0, 0, 0.48, 20.0)).fills[0].iter().map(|x| (x.t, x.px, x.size, x.how)).collect::<Vec<_>>();
+    // 110 shares came at our price, 10 beyond the queue, half of them ours; a lower print takes what it is large enough for
+    assert_eq!(f, [(3_000, 0.48, 5.0, HOW_QUEUE), (6_000, 0.48, 9.0, HOW_THROUGH)]);
+}
+
+#[test]
+fn a_print_in_the_same_millisecond_misses_an_arriving_quote_and_catches_a_leaving_one() {
+    let mut r = still();
+    let sent = r.run(&mut one_quote(0, 0, 0.48, 20.0)).trace.iter().find(|x| x[3] == 3.0).unwrap()[0] as i64;
+    let through = |t| (t, 0, 0.40, 5.0);
+    r.prints[0] = vec![through(sent + 99), through(sent + 100), through(sent + 101)];
+    let f = &r.run(&mut one_quote(0, 0, 0.48, 20.0)).fills[0];
+    assert_eq!(f.iter().map(|x| x.t).collect::<Vec<_>>(), [sent + 101]);
+
+    // everything is cancelled at the end of the window, 50000; the cancel lands 100 ms later
+    r.prints[0] = vec![through(50_000), through(50_100), through(50_101)];
+    let out = r.run(&mut one_quote(0, 0, 0.48, 20.0));
+    assert_eq!(out.fills[0].iter().map(|x| x.t).collect::<Vec<_>>(), [50_000, 50_100]);
+    assert_eq!(out.stat.sweeps[0], 1);
+    assert!(out.trace.iter().all(|x| x[0] < 50_000.0));
+}
+
+#[test]
+fn a_quote_that_would_cross_when_it_arrives_is_refused() {
+    let quote = || one_quote(0, 0, 0.51, 20.0);
+    let mut r = still();
+    r.prints[0] = vec![(9_000, 0, 0.30, 500.0)];
+    assert_eq!(r.run(&mut quote()).fills[0].len(), 1);
+    // the ask falls to 0.51 while the quote is on its way; the desk cannot know yet
+    r.book[0].push((1_090, [0.48, 0.49], 100.0));
+    let out = r.run(&mut quote());
+    assert_eq!((out.fills[0].len(), out.stat.rejects[0]), (0, 1));
+}
+
+#[test]
+fn a_taker_meets_the_book_after_trip_and_hold() {
+    let go = |r: &Round, limit, size| {
+        let mut sent = false;
+        r.run(&mut By(|c: &mut Core, v, k, _| {
+            if v == 0 && k == 0 && !sent {
+                sent = c.take(0, 0, taker(limit, size));
+            }
+            Action::Keep
+        }))
+    };
+    let mut r = still().with(&[("pf_taker_hold", 470.0)]);
+    let f = go(&r, 0.53, 150.0).fills[0][0];
+    let paid = 100.0 * (0.52 + 0.02 * 0.48) + 50.0 * (0.53 + 0.02 * 0.47);
+    assert!(f.size == 150.0 && (f.px * f.size - paid).abs() < 1e-9);
+    assert_eq!(go(&r, 0.53, 900.0).fills[0][0].size, 200.0); // the limit ends it, the rest is dropped
+    // the ask runs away in the last millisecond of the hold
+    r.book[0].push((f.t, [0.52, 0.44], 100.0));
+    assert!(go(&r, 0.53, 150.0).fills[0].is_empty());
+    r.book[0][1].0 = f.t + 1;
+    assert_eq!(go(&r, 0.53, 150.0).fills[0].len(), 1);
+}
+
+#[test]
+fn what_we_took_is_gone() {
+    let mut at = vec![9_000, 3_000, 2_000];
+    let out = still().run(&mut By(|c: &mut Core, v, k, t| {
+        at.iter().for_each(|&x| c.sched(1, x));
+        if (v, k) == (1, 0) && at.last() == Some(&t) {
+            at.pop();
+            c.take(1, 0, Taker { deplete_ms: 5_000, ..taker(0.51, 80.0) });
+        }
+        Action::Keep
+    }));
+    assert_eq!(out.fills[1].iter().map(|x| x.size).collect::<Vec<_>>(), [80.0, 20.0, 80.0]);
+}
+
+#[test]
+fn news_of_a_fill_takes_its_time() {
+    let mut r = still();
+    r.prints[0] = vec![(5_000, 0, 0.40, 10.0)];
+    let mut first = [i64::MAX; 2];
+    let mut quote = one_quote(0, 0, 0.48, 10.0);
+    r.run(&mut By(|c: &mut Core, v, k, t| {
+        if v == 0 && c.pos[0][0] > 0.0 {
+            first[0] = first[0].min(t);
+        }
+        if v == 1 && c.net_seen[0] > 0.0 {
+            first[1] = first[1].min(t);
+        }
+        c.sched(v, t + 1);
+        quote.side(c, v, k, t)
+    }));
+    assert_eq!(first, [5_000 + SEE[0][0], 5_000 + SEE[0][0] + 180]);
+}
+
+#[test]
+fn the_order_budget_holds() {
+    for seed in 0..10 {
+        let (_, r) = stormy(seed);
+        let r = r.with(&[("bud_rate", 0.002), ("bud_cap", 4.0), ("bud_floor", 0.0)]);
+        let out = r.run(&mut nosy());
+        let sent = out.stat.joins[0] + out.stat.rejects[0] + out.stat.taker_att[0];
+        assert!(sent as f64 <= 4.0 + 0.002 * 49_000.0 && out.stat.budget_waits > 0);
+    }
+}

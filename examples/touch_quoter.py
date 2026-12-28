@@ -21,7 +21,7 @@ class TouchQuoter(RE.Strategy):
         self.top = [[a["pf_px0"][:, 0], a["pf_px1"][:, 0]], [a["pm_px0"][:, 0], a["pm_px1"][:, 0]]]
 
     def side(self, e, v, k, t):
-        row = int(e.cur[v])
+        row = int(e.row[v])
         best = float(self.top[v][k][row])
         net = (e.pos[0, 0] - e.pos[0, 1]) + (e.pos[1, 0] - e.pos[1, 1])   # signed YES shares over both venues
         adding = net > 0 if k == 0 else net < 0
@@ -58,11 +58,11 @@ def synthetic_round(seed: int = 7, minutes: int = 30):
         tp, tk = ("pf_pt", "pf_pk") if pre == "pf" else ("pm_tt", "pm_tk")
         tx, tq = ("pf_pxp", "pf_pq") if pre == "pf" else ("pm_tpx", "pm_tsz")
         arrays[tp], arrays[tk], arrays[tx], arrays[tq] = t[j] + 100, k, np.round(px, 4), rng.uniform(5, 80, m)
-    arrays["quiet0"] = arrays["quiet1"] = np.ones(n, bool)
     bid, ask = arrays["pm_px0"][:, 0], 1.0 - arrays["pm_px1"][:, 0]      # venue 1's YES mid is the fair value
     arrays["fyes"], arrays["fspr"] = (bid + ask) / 2, ask - bid
     arrays["pf_dec_t"] = arrays["pm_dec_t"] = t[::4]                      # a decision per venue every second
-    params = dict(RE.DEFAULTS, tick=TICK, lo_t=0, hi_t=int(t[-1]) - 60_000)
+    params = dict(RE.DEFAULTS, tick=TICK, lo_t=0, hi_t=int(t[-1]) - 60_000, pf_local_see=60, pm_see=160,
+                  pf_see=200, pm_local_see=20)
     return params, arrays, fair
 
 

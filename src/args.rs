@@ -1,8 +1,10 @@
 //! The C ABI: one struct of named scalars and named arrays, borrowed from the caller for the length of the call.
 //! Everything is looked up by name, so the caller and a strategy only have to agree on names, never on a layout.
 
+use crate::engine::Stat;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 pub type Res<T> = Result<T, String>;
 
@@ -131,38 +133,47 @@ impl<'a> Args<'a> {
         self.input(name, KIND_U8)
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        self.arrays.contains_key(name)
+    }
+
+    /// Number of values of an array; 0 when the caller did not pass it.
+    pub fn len(&self, name: &str) -> usize {
+        self.arrays.get(name).map_or(0, |&j| self.lens[j].max(0) as usize)
+    }
+
     /// An output buffer and its capacity; `(null, 0)` when the caller did not pass it.
     pub fn out_f64(&self, name: &str) -> Res<(*mut f64, usize)> {
         let (p, n) = self.arr(name, KIND_F64)?;
         Ok((p as *mut f64, n))
     }
 
-    pub fn out_i64(&self, name: &str) -> Res<(*mut i64, usize)> {
-        let (p, n) = self.arr(name, KIND_I64)?;
-        Ok((p as *mut i64, n))
+    fn put<T>(&self, name: &str, kind: i64, vals: impl Iterator<Item = T>) -> Res<()> {
+        let (p, cap) = self.arr(name, kind)?;
+        for (j, x) in vals.enumerate() {
+            if j >= cap {
+                return Err(format!("output buffer `{name}` missing or too small (holds {cap})"));
+            }
+            // SAFETY: the caller of `new` vouches for pointer and length, `j < cap`
+            unsafe { (p as *mut T).add(j).write(x) };
+        }
+        Ok(())
+    }
+
+    /// Copies values into an output buffer; an error when they do not fit.
+    pub fn put_f64(&self, name: &str, vals: impl Iterator<Item = f64>) -> Res<()> {
+        self.put(name, KIND_F64, vals)
+    }
+
+    pub fn put_i64(&self, name: &str, vals: impl Iterator<Item = i64>) -> Res<()> {
+        self.put(name, KIND_I64, vals)
     }
 
     /// Hand back counters: values into `stat`, their names (joined by `\n`, floats marked `:f`) into `stat_names`.
-    pub fn put_stats(&self, stats: &[(&str, f64)], floats: &[&str]) -> Res<()> {
-        let (p, cap) = self.out_f64("stat")?;
-        let (np, ncap) = self.arr("stat_names", KIND_U8)?;
-        let text = stats
-            .iter()
-            .map(|(n, _)| if floats.contains(n) { format!("{n}:f") } else { n.to_string() })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if cap < stats.len() || ncap < text.len() + 1 {
-            return Err("`stat` / `stat_names` buffers missing or too small".into());
-        }
-        // SAFETY: capacities checked above
-        unsafe {
-            for (j, (_, v)) in stats.iter().enumerate() {
-                *p.add(j) = *v;
-            }
-            std::ptr::copy_nonoverlapping(text.as_ptr(), np as *mut u8, text.len());
-            *(np as *mut u8).add(text.len()) = 0;
-        }
-        Ok(())
+    pub fn put_stats(&self, stats: &[Stat]) -> Res<()> {
+        let names: Vec<String> = stats.iter().map(|s| format!("{}{}", s.0, if s.2 { ":f" } else { "" })).collect();
+        self.put_f64("stat", stats.iter().map(|s| s.1))?;
+        self.put("stat_names", KIND_U8, names.join("\n").bytes().chain([0]))
     }
 }
 
@@ -188,6 +199,63 @@ pub unsafe fn entry(call: *const Call, f: impl FnOnce(&Args) -> Res<()>) -> i32 
         *c.err.add(n) = 0;
     }
     1
+}
+
+/// Runs `n` calls as `entry` runs one, on `threads` threads (0: as many as the machine has), each thread taking the next
+/// call nobody has taken yet, so long and short rounds even out. The calls share nothing but what their arrays share
+/// (read-only). Returns how many failed, each with its message in its own `err`.
+///
+/// # Safety
+/// As `entry`, for each of the `n` calls at `calls`.
+pub unsafe fn entry_many(calls: *const Call, n: i64, threads: i64, f: impl Fn(&Args) -> Res<()> + Sync) -> i64 {
+    let n = n.max(0) as usize;
+    let threads = match threads {
+        t if t > 0 => t as usize,
+        _ => std::thread::available_parallelism().map_or(1, |x| x.get()),
+    }
+    .min(n);
+    let (next, failed, base) = (AtomicUsize::new(0), AtomicI64::new(0), calls as usize);
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= n {
+            break;
+        }
+        // SAFETY: `i < n`; the caller vouches for the calls
+        if unsafe { entry((base as *const Call).add(i), |a| f(a)) } != 0 {
+            failed.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    if threads <= 1 {
+        work();
+    } else {
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(work);
+            }
+        });
+    }
+    failed.into_inner()
+}
+
+/// Exports a strategy's `run` twice: `$one(call)` replays one round (0, or 1 with the message in `err`), `$many(calls,
+/// n, threads)` replays `n` on all cores and returns how many failed (see `entry_many`).
+#[macro_export]
+macro_rules! export {
+    ($one:ident, $many:ident, $run:path) => {
+        /// # Safety
+        /// Every pointer in `call` must be valid for the length given with it, for the whole call.
+        #[no_mangle]
+        pub unsafe extern "C" fn $one(call: *const $crate::args::Call) -> i32 {
+            $crate::args::entry(call, |a| $run(a))
+        }
+
+        /// # Safety
+        /// As the one-round entry, for each of the `n` calls at `calls`.
+        #[no_mangle]
+        pub unsafe extern "C" fn $many(calls: *const $crate::args::Call, n: i64, threads: i64) -> i64 {
+            $crate::args::entry_many(calls, n, threads, |a| $run(a))
+        }
+    };
 }
 
 /// Sequential `usize` constants plus the list of their names, for parameters a strategy reads by index in its

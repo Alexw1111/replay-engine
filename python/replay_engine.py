@@ -7,8 +7,9 @@ Two ways to use it:
     one Python call per decision, so it is slow; it is for getting a decision law right before porting it.
 
 `params` is a dict of scalar settings (numbers and flags), `arrays` a dict of numpy arrays; both sides agree on names
-only. Engine settings are `DEFAULTS` below, market arrays are read in `Feed::from_args` of `src/engine.rs`. Fills come back per venue as tuples
-`(t_ms, side, price, size, "through" | "queue")`, counters as a dict.
+only. Engine settings are `DEFAULTS` below, market arrays are read in `Feed::from_args` of `src/feed.rs`: books and
+prints with the venue's own time stamps, the engine adds what each site sees late. Fills come back per venue as tuples
+`(t_ms, side, price, size, how)` (`how` one of `_HOW`; the price holds taker fees), counters as a dict.
 
 Sides: k = 0 YES bid, 1 NO bid. Venues: v = 0 (`pf`), 1 (`pm`).
 """
@@ -24,7 +25,7 @@ import numpy as np
 
 _pd, _pi, _pb = C.POINTER(C.c_double), C.POINTER(C.c_int64), C.POINTER(C.c_uint8)
 _CB = C.CFUNCTYPE(C.c_int32, C.c_int64, C.c_int64, C.c_int64, C.c_int64, C.c_double)
-_HOW = ("through", "queue", "taker_hedge", "taker_arb", "taker_pair")
+_HOW = ("through", "queue", "taker_hedge", "taker_arb", "taker_pair", "taker_sell_tp")
 
 
 class _Call(C.Structure):  # `Call` of src/args.rs, same field order
@@ -37,7 +38,7 @@ class _Call(C.Structure):  # `Call` of src/args.rs, same field order
 
 
 # Decision trace, for comparing two strategies decision by decision: set TRACE_CAP > 0 and the next replay leaves
-# its side decisions in LAST_TRACE as rows `[t, v, k, code, px, size]` (code 0 keep, 1 cancel, 2 re-price, 3 place).
+# its side decisions in LAST_TRACE as rows `[t, v, k, code, px, size]` (code 0 keep, 1 cancel, 2 re-price, 3 place, 4 sale).
 TRACE_CAP = 0
 LAST_TRACE = None
 
@@ -48,14 +49,125 @@ def lib_file(directory, name: str) -> str:
     return str(Path(directory) / f)
 
 
-def _native(a):
-    """Contiguous f64 / i64 / u8 view or copy of `a`, and its element kind."""
+_KIND = {np.dtype(np.float64): 0, np.dtype(np.int64): 1, np.dtype(np.uint8): 2}
+
+
+def native(a) -> np.ndarray:
+    """`a` in the engine's terms: contiguous f64, i64 or (for flags) u8; `a` itself when it already is."""
     a = np.asarray(a)
-    if a.dtype == np.bool_ or a.dtype == np.uint8:
-        return np.ascontiguousarray(a, dtype=np.uint8), 2
-    if a.dtype.kind in "iu":
-        return np.ascontiguousarray(a, dtype=np.int64), 1
-    return np.ascontiguousarray(a, dtype=np.float64), 0
+    dt = np.uint8 if a.dtype.kind == "b" or a.dtype == np.uint8 else np.int64 if a.dtype.kind in "iu" else np.float64
+    return np.ascontiguousarray(a, dtype=dt)
+
+
+def threads() -> int:
+    """Cores to use: `REPLAY_THREADS`, else the ones this process may run on (all processor groups on Windows)."""
+    n = os.environ.get("REPLAY_THREADS")
+    if n:
+        return int(n)
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or 1
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+
+TAKER_ROOM = 2048       # fill slots per venue beyond one per print; a round that needs more is run again with plenty
+
+
+_OUT = ("n_fills", "stat", "stat_names", *(f"o_{v}_{x}" for v in ("pf", "pm") for x in ("t", "k", "px", "f", "how")))
+_OUT_KINDS = (1, 0, 2) + (1, 1, 0, 0, 1) * 2
+_N_STAT, _N_STAT_NAMES = 128, 4096
+_KEYS: dict = {}
+
+
+def _keys(names: tuple, extra: tuple = ()) -> bytes:
+    """`names` (and `extra`) joined by newlines, encoded; the same few key sets come back call after call."""
+    got = _KEYS.get(names)
+    if got is None:
+        got = _KEYS[names] = "\n".join(names + extra).encode()
+    return got
+
+
+def _len(a) -> int:
+    return 0 if a is None else len(a)
+
+
+class _Calls:
+    """Calls ready for the engine. An input array object is converted once per batch, however many calls share it
+    (the rounds' arrays are shared by every configuration replayed on them); the outputs of all calls are slices of a
+    few blocks allocated once per batch."""
+
+    def __init__(self, jobs, room: int = 0, trace: int = 0):
+        n = self.n = len(jobs)
+        room = room or TAKER_ROOM
+        caps = [(_len(a.get("pf_pt")) + room, _len(a.get("pm_tt")) + room) for _, a in jobs]
+        self.off = np.cumsum([0] + [c0 + c1 for c0, c1 in caps])
+        tot = int(self.off[-1])
+        self.fills = [np.empty(tot, dt) for dt in (np.int64, np.int64, np.float64, np.float64, np.int64)]
+        self.n_fills, self.stat = np.zeros(2 * n, np.int64), np.zeros(_N_STAT * n)
+        self.stat_names = np.zeros(_N_STAT_NAMES * n, np.uint8)
+        fb = [x.ctypes.data for x in self.fills]
+        nfb, stb, snb = self.n_fills.ctypes.data, self.stat.ctypes.data, self.stat_names.ctypes.data
+        self.caps = caps
+        self.calls = (_Call * max(n, 1))()
+        self.errs = C.create_string_buffer(512 * max(n, 1))
+        ptrs, lens, kinds, starts, keep, seen = [], [], [], [], [], {}
+        for j, (params, arrays) in enumerate(jobs):
+            starts.append(len(ptrs))
+            names = []
+            for name, a in arrays.items():
+                if a is None:
+                    continue
+                m = seen.get(id(a))
+                if m is None:
+                    x = native(a)
+                    m = seen[id(a)] = (x.ctypes.data, x.size, _KIND[x.dtype])
+                    keep += (a, x)  # `a` too: its id must not be reused while the batch lives
+                names.append(name)
+                ptrs.append(m[0]); lens.append(m[1]); kinds.append(m[2])
+            o, (c0, c1) = int(self.off[j]), caps[j]
+            ptrs += (nfb + 16 * j, stb + 8 * _N_STAT * j, snb + _N_STAT_NAMES * j,
+                     *(p + 8 * o for p in fb), *(p + 8 * (o + c0) for p in fb))
+            lens += (2, _N_STAT, _N_STAT_NAMES, c0, c0, c0, c0, c0, c1, c1, c1, c1, c1)
+            kinds += _OUT_KINDS
+            an, pn = _keys(tuple(names), _OUT), _keys(tuple(params))
+            pv = np.array(list(params.values()), np.float64)
+            keep += (pv,)
+            self.calls[j] = _Call(len(params), pn, len(pn), pv.ctypes.data_as(_pd), len(names) + len(_OUT), an, len(an),
+                                  None, None, None, _CB(), C.cast(C.byref(self.errs, 512 * j), C.c_char_p), 512)
+        self.ptrs, self.lens, self.kinds = (np.array(x, np.int64) for x in (ptrs, lens, kinds))
+        pb, lb, kb = (x.ctypes.data for x in (self.ptrs, self.lens, self.kinds))
+        for j, st in enumerate(starts):
+            c = self.calls[j]
+            c.array_ptrs = C.cast(pb + 8 * st, C.POINTER(C.c_void_p))
+            c.array_lens, c.array_kinds = C.cast(lb + 8 * st, _pi), C.cast(kb + 8 * st, _pi)
+        self._keep = keep
+        if trace:
+            raise ValueError("a decision trace is for one replay at a time")
+
+    def result(self, j: int):
+        """`(venue 0 fills, venue 1 fills, counters)` of call `j`, or an exception (`OverflowError`: out of fill slots)."""
+        msg = self.errs.raw[512 * j: 512 * j + 512].split(b"\0", 1)[0]
+        if msg:
+            text = msg.decode(errors="replace")
+            return OverflowError(text) if "too small" in text else RuntimeError(text)
+        raw = self.stat_names[_N_STAT_NAMES * j: _N_STAT_NAMES * (j + 1)].tobytes().split(b"\0", 1)[0]
+        vals = self.stat[_N_STAT * j: _N_STAT * (j + 1)].tolist()
+        stat = {name: (vals[i] if f else int(vals[i])) for i, (name, f) in enumerate(_stat_names(raw))}
+        res, o = [], int(self.off[j])
+        for v, nf in enumerate(self.n_fills[2 * j: 2 * j + 2].tolist()):
+            t, k, px, q, how = (x[o: o + nf].tolist() for x in self.fills)
+            res.append([(t[i], k[i], px[i], q[i], _HOW[how[i]]) for i in range(nf)])
+            o += self.caps[j][0]
+        return res[0], res[1], stat
+
+
+_NAMES: dict = {}
+
+
+def _stat_names(raw: bytes):
+    got = _NAMES.get(raw)
+    if got is None:
+        got = _NAMES[raw] = [(n[:-2], True) if n.endswith(":f") else (n, False) for n in raw.decode().split("\n")]
+    return got
 
 
 class Library:
@@ -65,54 +177,72 @@ class Library:
         self._dll = C.CDLL(path)
         self._fns = {}
 
-    def replay(self, entry: str, params: dict, arrays: dict, callback=None):
+    def _fn(self, name: str, many: bool):
+        fn = self._fns.get(name)
+        if fn is None:
+            fn = self._fns[name] = getattr(self._dll, name)
+            fn.argtypes = [C.POINTER(_Call), C.c_int64, C.c_int64] if many else [C.POINTER(_Call)]
+            fn.restype = C.c_int64 if many else C.c_int32
+        return fn
+
+    def replay(self, entry: str, params: dict, arrays: dict, callback=None, room: int = 0):
         """Replay one round: `(venue 0 fills, venue 1 fills, counters)`. Arrays that are `None` are left out."""
         global LAST_TRACE
-        fn = self._fns.get(entry)
-        if fn is None:
-            fn = self._fns[entry] = getattr(self._dll, entry)
-            fn.argtypes, fn.restype = [C.POINTER(_Call)], C.c_int32
-
-        fills = {}
-        out = {"n_fills": np.zeros(2, np.int64), "stat": np.zeros(64), "stat_names": np.zeros(2048, np.uint8)}
-        for pre, prints in (("pf", arrays.get("pf_pt")), ("pm", arrays.get("pm_tt"))):
-            cap = max(1, (0 if prints is None else len(prints)) + 8192)  # maker prints + taker IOC fills
-            fills[pre] = [np.empty(cap, dt) for dt in (np.int64, np.int64, np.float64, np.float64, np.int64)]
-            out.update(zip((f"o_{pre}_{n}" for n in ("t", "k", "px", "f", "how")), fills[pre]))
         if TRACE_CAP > 0:
-            out["trace"], out["n_trace"] = np.zeros((TRACE_CAP, 6)), np.zeros(1, np.int64)
-
-        names, held, kinds = [], [], []
-        for name, a in (*arrays.items(), *out.items()):
-            if a is not None:
-                a, kind = _native(a)
-                names.append(name); held.append(a); kinds.append(kind)
-        n = len(held)
-        pn, an = "\n".join(params).encode(), "\n".join(names).encode()
-        pv = np.fromiter(map(float, params.values()), np.float64, len(params))
-        lens, kinds = np.array([a.size for a in held], np.int64), np.array(kinds, np.int64)
-        err = C.create_string_buffer(512)
-        c = _Call(len(params), pn, len(pn), pv.ctypes.data_as(_pd), n, an, len(an),
-                  (C.c_void_p * n)(*(a.ctypes.data for a in held)), lens.ctypes.data_as(_pi),
-                  kinds.ctypes.data_as(_pi), callback or _CB(), C.cast(err, C.c_char_p), len(err))
-        if fn(C.byref(c)) != 0:
-            raise RuntimeError(f"{entry}: {err.value.decode(errors='replace')}")
-
+            tr = {"trace": np.zeros((TRACE_CAP, 6)), "n_trace": np.zeros(1, np.int64)}
+            arrays = {**arrays, **tr}
+        b = _Calls([(params, arrays)], room)
+        if callback is not None:
+            b.calls[0].callback = callback
+        self._fn(entry, False)(b.calls)
+        r = b.result(0)
+        room = room or TAKER_ROOM
+        if isinstance(r, OverflowError) and room < 1 << 20:
+            return self.replay(entry, params, arrays, callback, room * 32)
+        if isinstance(r, Exception):
+            raise RuntimeError(f"{entry}: {r}")
         if TRACE_CAP > 0:
-            LAST_TRACE = out["trace"][: min(int(out["n_trace"][0]), TRACE_CAP)]
-        stat = {}
-        for j, name in enumerate(out["stat_names"].tobytes().split(b"\0", 1)[0].decode().split("\n")):
-            stat[name[:-2] if name.endswith(":f") else name] = (
-                float(out["stat"][j]) if name.endswith(":f") else int(out["stat"][j]))
-        res = []
-        for pre, nf in zip(("pf", "pm"), out["n_fills"].tolist()):
-            t, k, px, f, how = (a[:nf].tolist() for a in fills[pre])
-            res.append([(t[j], k[j], px[j], f[j], _HOW[how[j]]) for j in range(nf)])
-        return res[0], res[1], stat
+            LAST_TRACE = tr["trace"][: int(tr["n_trace"][0])]
+        return r
+
+    def replay_many(self, entry: str, jobs, n_threads: int = 0, chunk: int = 0, then=None) -> list:
+        """Replays `jobs`, an iterable of `(params, arrays)` (a generator is fine: it is drawn one chunk at a time), on
+        `n_threads` cores (0: `threads()`) through the strategy's `<entry>_many`. Returns the results in order, or
+        `then(i, result)` of them. The engine's own threads take the calls one by one; meanwhile Python makes and marshals
+        the next chunk and reads (and `then`s) the last one, so it stays off the critical path."""
+        from concurrent.futures import ThreadPoolExecutor
+        from itertools import islice
+
+        fn = self._fn(entry + "_many", True)
+        n_threads = n_threads or threads()
+        chunk = chunk or 8 * n_threads
+        it, out = iter(jobs), []
+
+        def collect(part, b, fut):
+            fut.result()
+            for j in range(b.n):
+                r = b.result(j)
+                if isinstance(r, OverflowError):
+                    r = self.replay(entry, *part[j], room=TAKER_ROOM * 32)
+                elif isinstance(r, Exception):
+                    raise RuntimeError(f"{entry}, job {len(out)}: {r}")
+                out.append(then(len(out), r) if then else r)
+
+        with ThreadPoolExecutor(1) as ex:
+            prev = None
+            while part := list(islice(it, chunk)):
+                b = _Calls(part)
+                fut = ex.submit(fn, b.calls, b.n, n_threads)
+                if prev:
+                    collect(*prev)
+                prev = (part, b, fut)
+            if prev:
+                collect(*prev)
+        return out
 
 
 # ---- strategies written in Python --------------------------------------------------------------------------------
-N_VIEW = 53
+N_VIEW = 47
 MAX_WAKES = 8
 KEEP = None
 
@@ -127,32 +257,37 @@ def place(px: float, size: float):
     return ("place", px, size)
 
 
+def sell(px: float, size: float):
+    """Post a sale of settled token `1 - k` at `1 - px` (only when nothing rests on this side)."""
+    return ("sell", px, size)
+
+
 class View:
-    """Engine state as the strategy sees it at a decision; arrays are `[venue, side]` unless noted. Read-only except
-    `hold` (no quoting on that side before that time; the engine wakes the venue when an order lands inside it)."""
+    """What the desk knows at a decision; arrays are `[venue, side]` unless noted. Read-only except `hold` (no quoting
+    on that side before that time; the engine wakes the venue when an order lands inside it)."""
 
     def __init__(self, hi_t: int):
         b = self.buf = np.zeros(N_VIEW, dtype=np.float64)
         blk = lambda j: b[4 * j: 4 * j + 4].reshape(2, 2)  # noqa: E731
-        # resting?, order in flight?, resting bid, its remaining size, queue ahead, size it was posted with,
-        # shares held, cash paid for them, hold-until time, resting? as the other venue sees it
-        self.rest, self.infl, self.b, self.s, self.a = blk(0), blk(1), blk(2), blk(3), blk(4)
-        self.q0, self.pos, self.cost, self.hold, self.rest_seen = blk(5), blk(6), blk(7), blk(8), blk(9)
-        # per venue: cash spent, signed YES net as the OTHER venue sees it, latest book row, round-trip EWMA,
-        # slowest of the last 8 round trips, orders in flight
-        self.spent, self.net_seen, self.cur = b[40:42], b[42:44], b[44:46]
-        self.lat_ewma, self.rtt_p95, self.in_flight = b[46:48], b[48:50], b[50:52]
+        # resting?, order in flight?, resting bid, its remaining size, size it was posted with, shares held, cash paid
+        # for them, hold-until time, resting? as the other venue sees it
+        self.rest, self.infl, self.b, self.s, self.q0 = blk(0), blk(1), blk(2), blk(3), blk(4)
+        self.pos, self.cost, self.hold, self.rest_seen = blk(5), blk(6), blk(7), blk(8)
+        # per venue: signed YES net as the OTHER venue sees it, latest book row the deciding site has (-1 none),
+        # round-trip EWMA, slowest of the last 8 round trips, orders in flight
+        self.net_seen, self.row, self.lat_ewma = b[36:38], b[38:40], b[40:42]
+        self.rtt_max, self.in_flight = b[42:44], b[44:46]
         self._wk = np.zeros(1 + 2 * MAX_WAKES, dtype=np.float64)
         self._hi_t = hi_t
 
     @property
     def bud_tok(self) -> float:
-        return float(self.buf[52])
+        return float(self.buf[46])
 
     def wake(self, v: int, t: int) -> None:
-        """Ask for a decision of venue `v` at `t` (once per time; nothing after the quoting window)."""
+        """Ask for a decision of venue `v` at `t` (nothing from the end of the quoting window on)."""
         n = int(self._wk[0])
-        if t <= self._hi_t and n < MAX_WAKES:
+        if t < self._hi_t and n < MAX_WAKES:
             self._wk[1 + 2 * n] = v
             self._wk[2 + 2 * n] = t
             self._wk[0] = n + 1
@@ -166,21 +301,31 @@ class Strategy:
         self.ctx = ctx
         self.stats = {}
 
+    def wakes(self, v: int):
+        """Times at which venue `v` should decide besides the engine's own triggers (its touch or the fair value
+        moved, a fill became known, an order landed): when its site learns of a signal, say."""
+        return ()
+
     def begin(self, e: View, v: int, t: int) -> None:
         """Once per venue decision, before the sides."""
 
     def side(self, e: View, v: int, k: int, t: int):
-        """Once per side with nothing in flight: `KEEP`, `cancel(...)` or `place(px, size)`."""
+        """Once per side with nothing in flight: `KEEP`, `cancel(...)`, `place(px, size)` or `sell(px, size)`."""
         return KEEP
 
-    def on_net(self, e: View, frm: int, delta: float) -> None:
+    def on_net(self, frm: int, delta: float) -> None:
         """Venue `frm`'s fill (signed YES shares) has just become visible at the other venue."""
 
 
-# Settings of the engine with neutral values: fixed latencies, no order budget, no fair-value filter. `lo_t` and
-# `hi_t` (the quoting window, ms) have no default.
+# Settings of the engine with neutral values: every site sees everything at once, fixed latencies, no order budget, no
+# cash limit, no fair-value filter. `lo_t` and `hi_t` (the quoting window, ms) have no default.
+#   pf_local_see / pm_see      how late Tokyo sees venue 0 / venue 1; pf_see / pm_local_see the same for Dublin
+#   *_taker_hold               how long the venue holds a crossing order before it matches
+#   *_cash, *_settle_ms        cash per venue (0 = unlimited), time until bought shares can be sold and proceeds spent
 DEFAULTS = dict(
     tick=0.01, min_size=1.0, max_fair_spr=1.0, mid_lo=0.0, use_pf=1, use_pm=1, pf_q_cut=1.0, pm_q_cut=1.0,
+    pf_local_see=0, pm_see=0, pf_see=0, pm_local_see=0, pf_taker_hold=0, pm_taker_hold=0,
+    pf_cash=0.0, pm_cash=0.0, pf_settle_ms=0, pm_settle_ms=0,
     pf_replace_ms=0, pm_replace_ms=0, pf_resched=1, pm_resched=1, pf_relay_rest=0, pm_relay_rest=0, pf_bound=0,
     use_bud=0, bud_rate=1.0, bud_cap=1.0, bud_floor=0.0, bud_batch=0.0,
     lat_heavy=0, pf_scalar=50, pm_scalar=50, sync_scalar=100, hol=0, pf_c_hedge=0, pm_c_hedge=0, t_ref=0,
@@ -202,6 +347,10 @@ def engine() -> Library:
 def run(strategy: Strategy, params: dict, arrays: dict):
     """Replay one round with a Python strategy: `(venue 0 fills, venue 1 fills, counters)`."""
     strategy.bind(SimpleNamespace(p=params, a=arrays))
+    arrays = dict(arrays)
+    for v, name in enumerate(("pf_dec_t", "pm_dec_t")):
+        asked = [np.asarray(x, np.int64) for x in (arrays.get(name), strategy.wakes(v)) if x is not None]
+        arrays[name] = np.concatenate(asked)
     e = View(int(params["hi_t"]))
     act = np.zeros(3, dtype=np.float64)
     raised = []
@@ -212,14 +361,14 @@ def run(strategy: Strategy, params: dict, arrays: dict):
                 a = strategy.side(e, v, k, t)
                 if a is None:
                     act[0] = 0.0
-                elif a[0] == "place":
-                    act[0], act[1], act[2] = 3.0, a[1], a[2]
+                elif a[0] in ("place", "sell"):
+                    act[0], act[1], act[2] = 3.0 if a[0] == "place" else 4.0, a[1], a[2]
                 else:
                     act[0] = 1.0 if a[1] else 2.0
             elif what == 0:
                 strategy.begin(e, v, t)
             else:
-                strategy.on_net(e, v, x)
+                strategy.on_net(v, x)
             return 0
         except BaseException as ex:  # noqa: BLE001 - carried across the C boundary and re-raised below
             raised.append(ex)

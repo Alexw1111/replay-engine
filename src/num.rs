@@ -107,31 +107,35 @@ pub fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
     slope * (x - xs[j]) + ys[j]
 }
 
-/// Shown size at `price` on one side of a book row (`lv` levels per row, best first). A price below every shown
-/// level of a full row is deeper than the snapshot: the queue ahead is unknown and taken as infinite.
-pub fn level_size(px: &[f64], sz: &[f64], lv: usize, row: usize, price: f64) -> f64 {
-    let o = row * lv;
-    let p0 = px[o];
-    if p0 <= 0.0 || !p0.is_finite() || price > p0 + EPS {
-        return 0.0;
-    }
+/// Shown size at `price` on one side of a book row (best first). A price below every shown level of a full row is
+/// deeper than the snapshot: the queue ahead is unknown and taken as infinite.
+pub fn level_size(px: &[f64], sz: &[f64], price: f64) -> f64 {
     let mut last = 0.0;
-    let mut shown = 0usize;
-    for j in 0..lv {
-        let p = px[o + j];
-        if !p.is_finite() || p <= 0.0 {
-            break;
+    for (&p, &s) in px.iter().zip(sz) {
+        if !(p > 0.0 && p.is_finite()) || price > p + EPS {
+            return 0.0;
         }
-        if (p - price).abs() <= EPS {
-            let s = sz[o + j];
+        if price >= p - EPS {
             return if s.is_finite() { s } else { 0.0 };
         }
         last = p;
-        shown += 1;
     }
-    if price < last - EPS && shown == lv {
-        f64::INFINITY
-    } else {
-        0.0
+    if last > 0.0 { f64::INFINITY } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_size_at_a_price() {
+        let (px, sz) = ([0.50, 0.49, 0.47], [10.0, 20.0, 30.0]);
+        assert_eq!(level_size(&px, &sz, 0.51), 0.0); // better than the touch: nobody ahead
+        assert_eq!(level_size(&px, &sz, 0.50), 10.0);
+        assert_eq!(level_size(&px, &sz, 0.47), 30.0);
+        assert_eq!(level_size(&px, &sz, 0.48), 0.0); // a gap between shown levels
+        assert_eq!(level_size(&px, &sz, 0.40), f64::INFINITY); // below a full row
+        assert_eq!(level_size(&[0.50, 0.49, 0.0], &sz, 0.40), 0.0); // the whole book is shown
+        assert_eq!(level_size(&[0.0; 3], &sz, 0.40), 0.0);
     }
 }

@@ -1,131 +1,155 @@
-//! The replay engine: everything that is the venue and the wire, nothing that is a strategy.
+//! The venues and the wire, nothing that is a strategy: books, queue-position fills, latency, orders in flight, the
+//! order budget, cash, and what each desk knows at which moment.
 //!
-//! It owns the merged event stream, both books, the queue-position fill model, the latency model, orders in flight,
-//! venue 0's order budget, cross-venue sync lag and the counters. A `Strategy` is asked, per venue decision and per
-//! side, what it wants (`Action`); the engine turns that into an order or a cancel that lands later.
+//! Sides: k = 0 YES bid, 1 NO bid. Selling NO at `1 - b` is the YES bid at `b`, so a sale is an order on the side it
+//! competes with. Venues: v = 0 (`pf` in names) and 1 (`pm`); each is traded from its own site (0 Tokyo, 1 Dublin).
+//! Venue 1's YES mid is the fair value both quote around, and only venue 0 has an order budget.
 //!
-//! Sides: k = 0 YES bid, 1 NO bid. Venues: v = 0 (`pf` in names) and v = 1 (`pm`); venue 1's YES mid is the fair
-//! value both venues quote around, and only venue 0 has an order budget.
+//! Two states are kept apart. The venue's truth (`mkt`) is private: a fill changes it at once. The desk's knowledge is
+//! what strategies read (`rest`, `s`, `pos`, ...): it changes when the news arrives. Latencies are round trips, so an
+//! order takes effect when its answer is back, which is the late end of the truth.
+//!
+//! Order of things within one millisecond: book rows, prints, arrivals (orders, news), decisions. An order that lands
+//! in the same millisecond as a print does not get that print, and a cancel does not escape it.
 
 use crate::args::{Args, Res};
-use crate::num::{bis, interp, level_size, mn, mx, rnd, EPS};
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use crate::feed::{advance, Feed};
+use crate::num::{interp, level_size, mn, mx, rnd, EPS};
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 
+/// Long before any time stamp.
 pub const NEG: i64 = -1_000_000_000_000_000;
-pub const ACT_CANCEL: i64 = 0;
-pub const ACT_PLACE: i64 = 1;
+/// Slots of the latency uniforms, one per `SLOT_MS`, used cyclically.
+pub const LAT_SLOTS: usize = 16384;
+const SLOT_MS: i64 = 250;
+/// Offset (in slots) of the draw behind a hedged second cancel.
+const HEDGE_SLOTS: i64 = 7999;
+/// Prints and book rows of venue 0 come from different clocks. Within this distance of a print, a book row may
+/// already contain it.
+const PRINT_TOL_MS: i64 = 1500;
+/// The fair value is unusable once venue 1's book has been silent this long.
+const FAIR_MAX_AGE_MS: i64 = 60_000;
+
+/// How a fill came about (the `how` column).
 pub const HOW_THROUGH: i64 = 0;
 pub const HOW_QUEUE: i64 = 1;
 pub const HOW_TAKER_HEDGE: i64 = 2;
 pub const HOW_TAKER_ARB: i64 = 3;
 pub const HOW_TAKER_PAIR: i64 = 4;
+pub const HOW_TAKER_SELL_TP: i64 = 5;
 
-/// Exact live Predict.fun taker fee per share (`0.02 * min(p, 1-p) * fee_mult`).
+/// Taker fee per share: venue 0 `0.02 * min(p, 1-p)`, venue 1 `0.07 * p * (1-p)`, times `mult`.
 #[inline(always)]
-pub fn pf_taker_fee(px: f64, fee_mult: f64) -> f64 {
-    0.02 * mn(px, 1.0 - px) * fee_mult
+pub fn taker_fee(v: usize, px: f64, mult: f64) -> f64 {
+    if v == 0 {
+        0.02 * mn(px, 1.0 - px) * mult
+    } else {
+        0.07 * px * (1.0 - px) * mult
+    }
 }
 
-/// Exact live Polymarket crypto taker fee per share (`0.07 * p * (1-p) * fee_mult`).
+/// Whole hundredths of a share.
 #[inline(always)]
-pub fn pm_taker_fee(px: f64, fee_mult: f64) -> f64 {
-    0.07 * px * (1.0 - px) * fee_mult
+pub fn floor_shares(x: f64) -> f64 {
+    (x * 100.0 + 1e-9).floor() / 100.0
 }
-
-/// Engine-tracked future-L2 real-fee taker IOC counters (kept separate from `N_G` for 100% ABI parity).
-#[derive(Clone, Copy, Default)]
-pub struct TakerStat {
-    pub att: [i64; 2],
-    pub fills: [i64; 2],
-    pub sh: [f64; 2],
-    pub fee: [f64; 2],
-    pub hedge_fills: i64,
-    pub arb_fills: i64,
-    pub pair_fills: i64,
-}
-
-// engine counters (`Core::stat`); `+ v` where marked
-pub const G_JOINS: usize = 0; // + v
-pub const G_MOVES: usize = 2; // + v
-pub const G_SWEEPS: usize = 4; // + v: fills while a cancel was in flight
-pub const G_OPP_DIR: usize = 6;
-pub const G_SAME_DIR: usize = 7;
-pub const G_MAX_ABS_NET: usize = 8;
-pub const G_END_ABS_NET: usize = 9;
-pub const G_P99_LAT: usize = 10; // + v
-pub const G_BUDGET_WAITS: usize = 12;
-pub const G_BAD_ACTIONS: usize = 13; // a cancel with nothing resting, or a place on top of a resting quote
-pub const N_G: usize = 14;
-pub const ENGINE_STATS: [&str; N_G] = [
-    "pf_joins", "pm_joins", "pf_moves", "pm_moves", "inflight_sweeps_pf", "inflight_sweeps_pm", "opp_dir_60s_pairs",
-    "same_dir_10s_pairs", "max_abs_net", "end_abs_net", "p99_lat_pf", "p99_lat_pm", "pf_budget_waits", "bad_actions",
-];
-pub const ENGINE_FLOAT_STATS: [&str; 4] = ["max_abs_net", "end_abs_net", "p99_lat_pf", "p99_lat_pm"];
 
 /// What a strategy wants for one side of one venue.
 #[derive(Clone, Copy)]
 pub enum Action {
-    /// Leave the side as it is.
     Keep,
     /// Pull the resting quote. `must_go = false` is a re-price, which waits when the order budget is empty.
     Cancel { must_go: bool },
-    /// Post a bid (only when nothing rests on this side).
+    /// Post a post-only bid (only when nothing rests on this side).
     Place { px: f64, size: f64 },
+    /// Post a post-only sale of settled token `1 - k` at `1 - px`.
+    PlaceSell { px: f64, size: f64 },
+}
+
+/// An order that takes what it finds up to `limit` and drops the rest.
+#[derive(Clone, Copy)]
+pub struct Taker {
+    /// highest price per share of token `k`; for a sale of token `1 - k`, one minus the lowest
+    pub limit: f64,
+    pub size: f64,
+    /// `HOW_TAKER_*`, reported with the fill
+    pub tag: i64,
+    pub fee_mult: f64,
+    /// share of the shown size that is really there
+    pub depth_frac: f64,
+    /// how long a level stays used up after we took from it
+    pub deplete_ms: i64,
+    pub sell: bool,
 }
 
 pub trait Strategy {
+    /// Extra decision times of venue `v` (its touch, the fair value and own fills already wake it).
+    fn wakes(&self, _v: usize, _out: &mut Vec<i64>) {}
     /// Once per venue decision, before the sides.
     fn begin(&mut self, c: &mut Core, v: usize, t: i64);
     /// Once per side that has nothing in flight.
     fn side(&mut self, c: &mut Core, v: usize, k: usize, t: i64) -> Action;
-    /// Venue `from`'s fill (signed YES shares) has just become visible at the other venue.
-    fn on_net(&mut self, _c: &mut Core, _from: usize, _delta: f64) {}
+    /// Venue `from`'s fill (signed YES shares) has just become known at the other venue.
+    fn on_net(&mut self, _from: usize, _delta: f64) {}
 }
 
-/// Engine settings (`EP::from_args` lists the parameter names).
+/// Engine settings; `from_args` lists the parameter names.
 pub struct EP {
     pub tick: f64,
     pub min_size: f64,
     pub max_fair_spr: f64,
     pub mid_lo: f64,
+    /// the quoting window: decisions from `lo_t` on, everything is cancelled at `hi_t`
     pub lo_t: i64,
     pub hi_t: i64,
     pub enabled: [bool; 2],
-    pub q_cut: [f64; 2],
-    pub replace_ms: [i64; 2],
-    pub resched_after_cancel: [bool; 2],
-    /// venue v's resting flags are relayed to the other venue (after the sync lag)
-    pub relay_rest: [bool; 2],
-    pub pf_bound: bool,
+    /// `see[s][v]`: how late site `s` sees venue `v`
+    see: [[i64; 2]; 2],
+    /// how long a venue holds a crossing order before it matches
+    taker_hold: [i64; 2],
+    /// share of a print's excess over the queue that reaches us
+    q_cut: [f64; 2],
+    replace_ms: [i64; 2],
+    resched_after_cancel: [bool; 2],
+    /// venue v's resting flags are relayed to the other venue
+    relay_rest: [bool; 2],
+    /// a shown size below the assumed queue caps the queue (venue 0)
+    pf_bound: bool,
+    /// cash per venue (0 = unlimited) and how long bought shares and sale proceeds take to settle
+    cash: [f64; 2],
+    settle_ms: [i64; 2],
     // venue 0's order budget (token bucket; cancels inside one batch window share a token)
     pub use_bud: bool,
-    pub bud_rate: f64,
-    pub bud_cap: f64,
-    pub bud_floor: f64,
-    pub bud_batch: f64,
-    // latency model: a fixed delay per venue, or (`lat_heavy`) draws from an empirical quantile table through
-    // per-slot uniforms the caller supplies, shifted by orders in flight and by bursts, plus gateway queueing
-    pub lat_heavy: bool,
-    pub scalar: [i64; 2],
-    pub sync_scalar: i64,
-    pub hol: i64,
-    pub c_hedge: [i64; 2],
-    pub t_ref: i64,
-    pub pf_base: f64,
-    pub pm_scale: f64,
-    pub sync_base: f64,
-    pub sync_jit: f64,
-    pub q_sh: f64,
-    pub bn_sh: f64,
-    // burst flag of the latency model: the move signal within 3 s is at or over its threshold
-    pub use_mv: bool,
-    pub mv_bp: f64,
+    bud_rate: f64,
+    bud_cap: f64,
+    bud_floor: f64,
+    bud_batch: f64,
+    // latency: a fixed round trip per venue, or (`lat_heavy`) draws from an empirical quantile table through per-slot
+    // uniforms the caller supplies, shifted by orders in flight and by bursts, plus gateway queueing
+    lat_heavy: bool,
+    scalar: [i64; 2],
+    sync_scalar: i64,
+    hol: i64,
+    c_hedge: [i64; 2],
+    t_ref: i64,
+    pf_base: f64,
+    pm_scale: f64,
+    sync_base: f64,
+    sync_jit: f64,
+    q_sh: f64,
+    bn_sh: f64,
+    // a burst: the move signal within 3 s is at or over its threshold
+    use_mv: bool,
+    mv_bp: f64,
 }
 
 impl EP {
-    pub fn from_args(a: &Args) -> Res<EP> {
-        Ok(EP {
+    fn from_args(a: &Args) -> Res<EP> {
+        let two_f = |n: &str| Ok::<_, String>([a.f(&format!("pf_{n}"))?, a.f(&format!("pm_{n}"))?]);
+        let two_i = |n: &str| Ok::<_, String>([a.i(&format!("pf_{n}"))?, a.i(&format!("pm_{n}"))?]);
+        let two_on = |n: &str| Ok::<_, String>([a.on(&format!("pf_{n}"))?, a.on(&format!("pm_{n}"))?]);
+        let p = EP {
             tick: a.f("tick")?,
             min_size: a.f("min_size")?,
             max_fair_spr: a.f("max_fair_spr")?,
@@ -133,21 +157,25 @@ impl EP {
             lo_t: a.i("lo_t")?,
             hi_t: a.i("hi_t")?,
             enabled: [a.on("use_pf")?, a.on("use_pm")?],
-            q_cut: [a.f("pf_q_cut")?, a.f("pm_q_cut")?],
-            replace_ms: [a.i("pf_replace_ms")?, a.i("pm_replace_ms")?],
-            resched_after_cancel: [a.on("pf_resched")?, a.on("pm_resched")?],
-            relay_rest: [a.on("pf_relay_rest")?, a.on("pm_relay_rest")?],
+            see: [[a.i("pf_local_see")?, a.i("pm_see")?], [a.i("pf_see")?, a.i("pm_local_see")?]],
+            taker_hold: two_i("taker_hold")?,
+            q_cut: two_f("q_cut")?,
+            replace_ms: two_i("replace_ms")?,
+            resched_after_cancel: two_on("resched")?,
+            relay_rest: two_on("relay_rest")?,
             pf_bound: a.on("pf_bound")?,
+            cash: two_f("cash")?,
+            settle_ms: two_i("settle_ms")?,
             use_bud: a.on("use_bud")?,
             bud_rate: a.f("bud_rate")?,
             bud_cap: a.f("bud_cap")?,
             bud_floor: a.f("bud_floor")?,
             bud_batch: a.f("bud_batch")?,
             lat_heavy: a.on("lat_heavy")?,
-            scalar: [a.i("pf_scalar")?, a.i("pm_scalar")?],
+            scalar: two_i("scalar")?,
             sync_scalar: a.i("sync_scalar")?,
             hol: a.i("hol")?,
-            c_hedge: [a.i("pf_c_hedge")?, a.i("pm_c_hedge")?],
+            c_hedge: two_i("c_hedge")?,
             t_ref: a.i("t_ref")?,
             pf_base: a.f("pf_base")?,
             pm_scale: a.f("pm_scale")?,
@@ -157,152 +185,91 @@ impl EP {
             bn_sh: a.f("bn_sh")?,
             use_mv: a.on("use_mv")?,
             mv_bp: a.f("mv_bp")?,
-        })
+        };
+        let lags = [p.see[0], p.see[1], p.taker_hold, p.settle_ms, p.scalar, [p.sync_scalar, 0]];
+        if lags.iter().flatten().any(|&x| x < 0) {
+            return Err("latencies, view lags, holds and settlement times cannot be negative".into());
+        }
+        Ok(p)
     }
 }
 
-/// Market data of one round, borrowed from the caller.
-pub struct Feed<'a> {
-    /// book row times per venue; rows of `lv` levels, best first, per side
-    pub t: [&'a [i64]; 2],
-    pub px: [[&'a [f64]; 2]; 2],
-    pub sz: [[&'a [f64]; 2]; 2],
-    pub lv: [usize; 2],
-    pub quiet: [&'a [u8]; 2],
-    pub fyes: &'a [f64],
-    pub fspr: &'a [f64],
-    /// prints per venue: time, side whose bids they hit, price, size
-    pub pr_t: [&'a [i64]; 2],
-    pub pr_k: [&'a [i64]; 2],
-    pub pr_px: [&'a [f64]; 2],
-    pub pr_q: [&'a [f64]; 2],
-    pub mv_t: &'a [i64],
-    pub mv_sig: &'a [f64],
-    pub mv_thr: &'a [f64],
-    /// scheduled decision times per venue
-    pub dec_t: [&'a [i64]; 2],
-    /// latency uniforms per 250 ms slot (venue 0, venue 1, sync), and the quantile table they are read through
-    pub u: [&'a [f64]; 3],
-    pub lat_q: &'a [f64],
-    pub lat_ms: &'a [f64],
+/// What the latency model reads: uniforms per slot (venue 0, venue 1, sync), the quantile table, the burst signal.
+struct Wire<'a> {
+    u: [&'a [f64]; 3],
+    q: &'a [f64],
+    ms: &'a [f64],
+    mv_t: &'a [i64],
+    mv_sig: &'a [f64],
+    mv_thr: &'a [f64],
 }
 
-impl<'a> Feed<'a> {
-    pub fn from_args(a: &Args<'a>, p: &EP) -> Res<Self> {
-        let t = [a.i64s("pf_t")?, a.i64s("pm_t")?];
-        let px = [[a.f64s("pf_px0")?, a.f64s("pf_px1")?], [a.f64s("pm_px0")?, a.f64s("pm_px1")?]];
-        let sz = [[a.f64s("pf_sz0")?, a.f64s("pf_sz1")?], [a.f64s("pm_sz0")?, a.f64s("pm_sz1")?]];
-        let mut lv = [1usize; 2];
-        for v in 0..2 {
-            let n = t[v].len();
-            lv[v] = if n > 0 { px[v][0].len() / n } else { 1 };
-            for k in 0..2 {
-                if lv[v] == 0 || px[v][k].len() != n * lv[v] || sz[v][k].len() != n * lv[v] {
-                    return Err(format!("venue {v}: book arrays do not hold a whole number of levels per row"));
-                }
-            }
-        }
-        let f = Feed {
-            t,
-            px,
-            sz,
-            lv,
-            quiet: [a.u8s("quiet0")?, a.u8s("quiet1")?],
-            fyes: a.f64s("fyes")?,
-            fspr: a.f64s("fspr")?,
-            pr_t: [a.i64s("pf_pt")?, a.i64s("pm_tt")?],
-            pr_k: [a.i64s("pf_pk")?, a.i64s("pm_tk")?],
-            pr_px: [a.f64s("pf_pxp")?, a.f64s("pm_tpx")?],
-            pr_q: [a.f64s("pf_pq")?, a.f64s("pm_tsz")?],
+impl<'a> Wire<'a> {
+    fn from_args(a: &Args<'a>, p: &EP) -> Res<Self> {
+        let w = Wire {
+            u: [a.f64s("u_pf")?, a.f64s("u_pm")?, a.f64s("u_sy")?],
+            q: a.f64s("lat_q")?,
+            ms: a.f64s("lat_ms")?,
             mv_t: a.i64s("mv_t")?,
             mv_sig: a.f64s("mv_sig")?,
             mv_thr: a.f64s("mv_thr")?,
-            dec_t: [a.i64s("pf_dec_t")?, a.i64s("pm_dec_t")?],
-            u: [a.f64s("u_pf")?, a.f64s("u_pm")?, a.f64s("u_sy")?],
-            lat_q: a.f64s("lat_q")?,
-            lat_ms: a.f64s("lat_ms")?,
         };
-        let same = |x: usize, y: usize, what: &str| if x == y { Ok(()) } else { Err(format!("{what}: lengths differ")) };
-        same(f.quiet[0].len(), f.t[0].len(), "quiet0")?;
-        same(f.quiet[1].len(), f.t[0].len(), "quiet1")?;
-        same(f.fyes.len(), f.t[1].len(), "fyes")?;
-        same(f.fspr.len(), f.t[1].len(), "fspr")?;
-        for v in 0..2 {
-            same(f.pr_k[v].len(), f.pr_t[v].len(), "print sides")?;
-            same(f.pr_px[v].len(), f.pr_t[v].len(), "print prices")?;
-            same(f.pr_q[v].len(), f.pr_t[v].len(), "print sizes")?;
-        }
-        same(f.mv_sig.len(), f.mv_t.len(), "mv_sig")?;
-        if !f.mv_thr.is_empty() {
-            same(f.mv_thr.len(), f.mv_t.len(), "mv_thr")?;
+        if w.mv_sig.len() != w.mv_t.len() || (!w.mv_thr.is_empty() && w.mv_thr.len() != w.mv_t.len()) {
+            return Err("`mv_t`, `mv_sig`, `mv_thr` differ in length".into());
         }
         if p.lat_heavy {
-            if f.u.iter().any(|u| u.len() != LAT_SLOTS) {
+            if w.u.iter().any(|u| u.len() != LAT_SLOTS) {
                 return Err(format!("lat_heavy needs u_pf, u_pm, u_sy of {LAT_SLOTS} uniforms each"));
             }
-            if f.lat_q.len() < 2 || f.lat_q.len() != f.lat_ms.len() {
+            if w.q.len() < 2 || w.q.len() != w.ms.len() {
                 return Err("lat_heavy needs the quantile table lat_q / lat_ms".into());
             }
         }
-        Ok(f)
+        Ok(w)
     }
 }
 
-pub const LAT_SLOTS: usize = 16384;
-
-/// Fill buffers owned by the caller.
-pub struct Out {
-    /// at most one fill per print
-    pub cap: [usize; 2],
-    pub t: [*mut i64; 2],
-    pub k: [*mut i64; 2],
-    pub px: [*mut f64; 2],
-    pub f: [*mut f64; 2],
-    pub how: [*mut i64; 2],
-    pub n: [usize; 2],
-}
-
-impl Out {
-    pub fn from_args(a: &Args) -> Res<Self> {
-        let mut o = Out {
-            cap: [0; 2],
-            t: [std::ptr::null_mut(); 2],
-            k: [std::ptr::null_mut(); 2],
-            px: [std::ptr::null_mut(); 2],
-            f: [std::ptr::null_mut(); 2],
-            how: [std::ptr::null_mut(); 2],
-            n: [0, 0],
-        };
-        for (v, pre) in ["o_pf", "o_pm"].iter().enumerate() {
-            let (t, c0) = a.out_i64(&format!("{pre}_t"))?;
-            let (k, c1) = a.out_i64(&format!("{pre}_k"))?;
-            let (px, c2) = a.out_f64(&format!("{pre}_px"))?;
-            let (f, c3) = a.out_f64(&format!("{pre}_f"))?;
-            let (how, c4) = a.out_i64(&format!("{pre}_how"))?;
-            o.cap[v] = c0.min(c1).min(c2).min(c3).min(c4);
-            (o.t[v], o.k[v], o.px[v], o.f[v], o.how[v]) = (t, k, px, f, how);
-        }
-        Ok(o)
-    }
+/// One of our quotes as the venue has it.
+#[derive(Clone, Copy, Default)]
+struct Quote {
+    on: bool,
+    sell: bool,
+    id: u32,
+    px: f64,
+    left: f64,
+    /// shares that trade before us at our price
+    ahead: f64,
+    /// first book row that has not been used to cap `ahead`
+    row: usize,
 }
 
 #[derive(Clone, Copy)]
-pub struct Ev {
+enum What {
+    /// a quote reaches the venue, `wire` ms after it was sent
+    Place { wire: i64, px: f64, size: f64, sell: bool },
+    Cancel { wire: i64 },
+    /// the taker order of this side (`Core::taker`) matches
+    Take { wire: i64 },
+    /// the desk hears of a fill of its quote `id`
+    Filled { id: u32, size: f64, usd: f64, sell: bool },
+    /// the other site hears of a fill (signed YES shares), of a quote coming or going
+    PeerNet { yes: f64 },
+    PeerRest { on: bool },
+    /// shares become sellable, proceeds spendable
+    Settled { shares: f64, usd: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct Ev {
     t: i64,
-    seq: i64,
-    kind: i64,
-    k: usize,
-    act: i64,
-    px: f64,
-    sz: f64,
-    t_dec: i64,
-    fee_mult: f64,
-    depth_frac: f64,
-    ttl_ms: i64,
+    seq: u32,
+    v: u8,
+    k: u8,
+    what: What,
 }
 impl PartialEq for Ev {
     fn eq(&self, o: &Self) -> bool {
-        self.t == o.t && self.seq == o.seq
+        self.cmp(o) == Ordering::Equal
     }
 }
 impl Eq for Ev {}
@@ -312,764 +279,993 @@ impl PartialOrd for Ev {
     }
 }
 impl Ord for Ev {
-    // min-heap on (t, seq): earliest first, then the order of scheduling
     fn cmp(&self, o: &Self) -> Ordering {
-        o.t.cmp(&self.t).then(o.seq.cmp(&self.seq))
+        (self.t, self.seq).cmp(&(o.t, o.seq))
     }
 }
 
-/// Engine state. Indexed `[venue][side]` unless noted.
+/// `px` is what a share cost, or brought in a sale, with taker fees.
+#[derive(Clone, Copy)]
+pub struct Fill {
+    pub t: i64,
+    pub k: usize,
+    pub px: f64,
+    pub size: f64,
+    pub how: i64,
+}
+
+/// Engine counters; two entries are venue 0 and venue 1.
+#[derive(Clone, Default)]
+pub struct Stats {
+    pub decisions: [i64; 2],
+    pub joins: [i64; 2],
+    pub moves: [i64; 2],
+    /// quotes refused because they would have crossed when they arrived
+    pub rejects: [i64; 2],
+    /// fills while a cancel was in flight
+    pub sweeps: [i64; 2],
+    pub opp_dir: i64,
+    pub same_dir: i64,
+    pub max_abs_net: f64,
+    pub end_abs_net: f64,
+    pub p99_lat: [f64; 2],
+    pub budget_waits: i64,
+    /// a cancel with nothing resting, a place on top of a resting quote, or one under the minimum size
+    pub bad_actions: i64,
+    pub taker_att: [i64; 2],
+    pub taker_fills: [i64; 2],
+    pub taker_sh: [f64; 2],
+    pub taker_fee: [f64; 2],
+    pub hedge_fills: i64,
+    pub arb_fills: i64,
+    pub pair_fills: i64,
+    pub sell_fills: [i64; 2],
+    pub sell_sh: [f64; 2],
+    /// orders cut, dropped or refused for lack of cash or settled shares
+    pub cash_waits: [i64; 2],
+    pub peak_cash: [f64; 2],
+    pub turnover: [f64; 2],
+    pub end_gross_sh: [f64; 2],
+}
+
+/// Name, value, and whether the value is a float.
+pub type Stat = (&'static str, f64, bool);
+
+impl Stats {
+    pub fn rows(&self) -> Vec<Stat> {
+        let mut out: Vec<Stat> = Vec::with_capacity(48);
+        let two = |out: &mut Vec<Stat>, n: [&'static str; 2], x: [f64; 2], f: bool| {
+            out.extend([(n[0], x[0], f), (n[1], x[1], f)]);
+        };
+        let i2 = |x: [i64; 2]| [x[0] as f64, x[1] as f64];
+        two(&mut out, ["pf_decisions", "pm_decisions"], i2(self.decisions), false);
+        two(&mut out, ["pf_joins", "pm_joins"], i2(self.joins), false);
+        two(&mut out, ["pf_moves", "pm_moves"], i2(self.moves), false);
+        two(&mut out, ["pf_rejects", "pm_rejects"], i2(self.rejects), false);
+        two(&mut out, ["inflight_sweeps_pf", "inflight_sweeps_pm"], i2(self.sweeps), false);
+        two(&mut out, ["pf_taker_att", "pm_taker_att"], i2(self.taker_att), false);
+        two(&mut out, ["pf_taker_fills", "pm_taker_fills"], i2(self.taker_fills), false);
+        two(&mut out, ["pf_taker_sh", "pm_taker_sh"], self.taker_sh, true);
+        two(&mut out, ["pf_taker_fee", "pm_taker_fee"], self.taker_fee, true);
+        two(&mut out, ["pf_sell_fills", "pm_sell_fills"], i2(self.sell_fills), false);
+        two(&mut out, ["pf_sell_sh", "pm_sell_sh"], self.sell_sh, true);
+        two(&mut out, ["pf_cash_waits", "pm_cash_waits"], i2(self.cash_waits), false);
+        two(&mut out, ["pf_peak_cash", "pm_peak_cash"], self.peak_cash, true);
+        two(&mut out, ["pf_turnover", "pm_turnover"], self.turnover, true);
+        two(&mut out, ["pf_end_gross_sh", "pm_end_gross_sh"], self.end_gross_sh, true);
+        two(&mut out, ["p99_lat_pf", "p99_lat_pm"], self.p99_lat, true);
+        out.extend([
+            ("opp_dir_60s_pairs", self.opp_dir as f64, false),
+            ("same_dir_10s_pairs", self.same_dir as f64, false),
+            ("max_abs_net", self.max_abs_net, true),
+            ("end_abs_net", self.end_abs_net, true),
+            ("pf_budget_waits", self.budget_waits as f64, false),
+            ("bad_actions", self.bad_actions as f64, false),
+            ("taker_hedge_fills", self.hedge_fills as f64, false),
+            ("taker_arb_fills", self.arb_fills as f64, false),
+            ("taker_pair_fills", self.pair_fills as f64, false),
+        ]);
+        out
+    }
+}
+
+/// Engine state. Public fields are what the desks know, indexed `[venue][side]` unless noted.
 pub struct Core<'a> {
-    pub f: Feed<'a>,
+    f: Feed<'a>,
+    w: Wire<'a>,
     pub p: EP,
+    now: i64,
+    /// the deciding site, and how many rows of each venue's book it has: `[site][venue]`
+    site: usize,
+    seen: [[usize; 2]; 2],
+
     pub rest: [[bool; 2]; 2],
+    pub rest_is_sell: [[bool; 2]; 2],
+    /// a quote or a cancel is on its way
     pub infl: [[bool; 2]; 2],
-    pub cinfl: [[bool; 2]; 2],
-    pub dirty: [[bool; 2]; 2],
-    /// resting bid, its remaining size, the queue ahead, the size it was posted with
+    /// the resting quote: price, size left, size it was posted with
     pub b: [[f64; 2]; 2],
     pub s: [[f64; 2]; 2],
-    pub a: [[f64; 2]; 2],
     pub q0: [[f64; 2]; 2],
+    /// shares held and what they cost
     pub pos: [[f64; 2]; 2],
     pub cost: [[f64; 2]; 2],
-    pub spent: [f64; 2],
-    pub trest: [[i64; 2]; 2],
-    /// no quoting on this side before this time; the engine wakes the venue when an order lands inside a hold
+    /// no quoting on this side before this time
     pub hold: [[i64; 2]; 2],
-    /// venue v's resting flags as the other venue sees them
+    /// venue v's resting flags and signed YES net as the other venue knows them
     pub rest_seen: [[bool; 2]; 2],
-    /// venue v's signed YES net as the other venue sees it
     pub net_seen: [f64; 2],
     pub bud_tok: f64,
-    bud_t: f64,
-    bud_last_rm: f64,
-    /// latest book row of each venue (-1 before the first)
-    pub cur: [i64; 2],
-    seq: i64,
-    last_fill: [Option<(i64, usize)>; 2],
-    lats: [Vec<i64>; 2],
-    pub stat: [f64; N_G],
     pub lat_ewma: [f64; 2],
-    pub lat_ring: [[f64; 8]; 2],
-    lat_ridx: [i64; 2],
-    gw_busy: [i64; 2],
     pub in_flight: [i64; 2],
-    heap: BinaryHeap<Ev>,
-    wakes: [HashSet<i64>; 2],
-    /// optional decision trace, rows of `[t, v, k, code, px, size]` (code 0 keep, 1 cancel, 2 re-price, 3 place)
-    trace: *mut f64,
-    trace_cap: usize,
-    pub n_trace: usize,
-    /// future-L2 real-fee taker IOC state (strictly independent of resting maker `infl`)
     pub taker_infl: [[bool; 2]; 2],
+    /// signed YES shares of taker orders on their way, per venue
     pub taker_pend_yes: [f64; 2],
-    pub taker_stat: TakerStat,
-    taker_consumed: [[HashMap<i64, (f64, i64)>; 2]; 2],
+
+    // the desk's books
+    cash: [f64; 2],
+    spent_net: [f64; 2],
+    settled: [[f64; 2]; 2],
+    infl_usd: [[f64; 2]; 2],
+    infl_sell: [[f64; 2]; 2],
+    dirty: [[bool; 2]; 2],
+    cinfl: [[bool; 2]; 2],
+    qid: [[u32; 2]; 2],
+    bud_t: i64,
+    bud_last_rm: i64,
+    lat_ring: [[f64; 8]; 2],
+    lats: [Vec<i64>; 2],
+    gw_busy: [i64; 2],
+    /// how many rows of the move signal are in the past
+    mv_n: usize,
+
+    // the venues' truth
+    mkt: [[Quote; 2]; 2],
+    mkt_rows: [usize; 2],
+    net: [f64; 2],
+    /// what fills the desk has not heard of yet have cost, and the shares they sold
+    unheard_usd: [f64; 2],
+    unheard_sold: [[f64; 2]; 2],
+    last_print: [i64; 2],
+    last_fill: [Option<(i64, usize)>; 2],
+    taker: [[Option<Taker>; 2]; 2],
+    /// levels we took from: price in 1/10000, shares, last time
+    used: [[Vec<(i64, f64, i64)>; 2]; 2],
+    next_id: u32,
+
+    seq: u32,
+    heap: BinaryHeap<Reverse<Ev>>,
+    /// asked-for decision times, latest first, and venues to decide in this millisecond
+    wakes: [Vec<i64>; 2],
+    due: [bool; 2],
+
+    pub stat: Stats,
+    pub fills: [Vec<Fill>; 2],
+    /// optional decision trace, rows of `[t, v, k, code, px, size]` (0 keep, 1 cancel, 2 re-price, 3 place, 4 sell)
+    trace: Option<Vec<[f64; 6]>>,
 }
 
 impl<'a> Core<'a> {
-    pub fn new(f: Feed<'a>, p: EP) -> Self {
+    fn new(f: Feed<'a>, w: Wire<'a>, p: EP) -> Self {
         let lat0 = [p.scalar[0] as f64, p.scalar[1] as f64];
+        let purse = |x: f64| if x > 0.0 { x } else { f64::INFINITY };
         Core {
+            now: NEG,
+            site: 0,
+            seen: [[0; 2]; 2],
             rest: [[false; 2]; 2],
+            rest_is_sell: [[false; 2]; 2],
             infl: [[false; 2]; 2],
-            cinfl: [[false; 2]; 2],
-            dirty: [[false; 2]; 2],
             b: [[0.0; 2]; 2],
             s: [[0.0; 2]; 2],
-            a: [[0.0; 2]; 2],
             q0: [[0.0; 2]; 2],
             pos: [[0.0; 2]; 2],
             cost: [[0.0; 2]; 2],
-            spent: [0.0; 2],
-            trest: [[0; 2]; 2],
             hold: [[NEG; 2]; 2],
             rest_seen: [[false; 2]; 2],
             net_seen: [0.0; 2],
             bud_tok: p.bud_cap,
-            bud_t: p.lo_t as f64,
-            bud_last_rm: -1e18,
-            cur: [-1, -1],
-            seq: 0,
-            last_fill: [None, None],
-            lats: [Vec::new(), Vec::new()],
-            stat: [0.0; N_G],
             lat_ewma: lat0,
-            lat_ring: [[lat0[0]; 8], [lat0[1]; 8]],
-            lat_ridx: [0, 0],
-            gw_busy: [NEG, NEG],
             in_flight: [0, 0],
-            heap: BinaryHeap::with_capacity(64),
-            wakes: [HashSet::new(), HashSet::new()],
-            trace: std::ptr::null_mut(),
-            trace_cap: 0,
-            n_trace: 0,
             taker_infl: [[false; 2]; 2],
             taker_pend_yes: [0.0; 2],
-            taker_stat: TakerStat::default(),
-            taker_consumed: [[HashMap::new(), HashMap::new()], [HashMap::new(), HashMap::new()]],
+            cash: [purse(p.cash[0]), purse(p.cash[1])],
+            spent_net: [0.0; 2],
+            settled: [[0.0; 2]; 2],
+            infl_usd: [[0.0; 2]; 2],
+            infl_sell: [[0.0; 2]; 2],
+            dirty: [[false; 2]; 2],
+            cinfl: [[false; 2]; 2],
+            qid: [[0; 2]; 2],
+            bud_t: p.lo_t,
+            bud_last_rm: NEG,
+            lat_ring: [[lat0[0]; 8], [lat0[1]; 8]],
+            lats: [Vec::new(), Vec::new()],
+            gw_busy: [NEG, NEG],
+            mv_n: 0,
+            mkt: [[Quote::default(); 2]; 2],
+            mkt_rows: [0, 0],
+            net: [0.0; 2],
+            unheard_usd: [0.0; 2],
+            unheard_sold: [[0.0; 2]; 2],
+            last_print: [NEG; 2],
+            last_fill: [None, None],
+            taker: [[None; 2]; 2],
+            used: Default::default(),
+            next_id: 0,
+            seq: 0,
+            heap: BinaryHeap::with_capacity(64),
+            wakes: Default::default(),
+            due: [false; 2],
+            stat: Stats::default(),
+            fills: Default::default(),
+            trace: None,
             f,
+            w,
             p,
         }
     }
 
-    /// Record every side decision into `buf` (`cap` rows of 6); `n_trace` counts them all, also past `cap`.
-    pub fn set_trace(&mut self, buf: *mut f64, cap: i64) {
-        if !buf.is_null() && cap > 0 {
-            self.trace = buf;
-            self.trace_cap = cap as usize;
-        }
+    // ---- what the deciding site can see ---------------------------------------------------------------------------
+
+    /// How late the deciding site sees venue `v`.
+    #[inline]
+    pub fn lag(&self, v: usize) -> i64 {
+        self.p.see[self.site][v]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push(&mut self, t: i64, kind: i64, k: usize, act: i64, px: f64, sz: f64, t_dec: i64) {
-        self.seq += 1;
-        self.heap.push(Ev {
-            t, seq: self.seq, kind, k, act, px, sz, t_dec,
-            fee_mult: 1.0, depth_frac: 1.0, ttl_ms: 0,
-        });
+    /// The latest row of venue `v`'s book the deciding site has.
+    #[inline]
+    pub fn row(&self, v: usize) -> Option<usize> {
+        self.seen[self.site][v].checked_sub(1)
     }
 
-    /// True if observed top ask at `obs_row` is already depleted within `deplete_ttl_ms`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn is_ask_depleted(
-        &self, v: usize, k: usize, obs_row: usize, ask_obs: f64, t_dec: i64,
-        depth_frac: f64, deplete_ttl_ms: i64, min_sz_e: f64,
-    ) -> bool {
-        let key = (ask_obs * 10_000.0).round() as i64;
-        if let Some(&(u_prev, t_prev)) = self.taker_consumed[v][k].get(&key) {
-            if t_dec - t_prev < deplete_ttl_ms {
-                let lv = self.f.lv[v];
-                let top_sz = self.f.sz[v][1 - k][obs_row * lv];
-                if top_sz * depth_frac - u_prev < min_sz_e {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Submit a future-L2 real-fee Taker IOC order on `(v, k)` at `t_dec`.
-    /// Enforces per-side in-flight lock, PF order budget, and exact wire latency.
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_taker_ioc(
-        &mut self, v: usize, k: usize, t_dec: i64, limit_px: f64, qty: f64,
-        tag_how: i64, fee_mult: f64, depth_frac: f64, deplete_ttl_ms: i64,
-    ) -> bool {
-        if self.taker_infl[v][k] {
-            return false;
-        }
-        if v == 0 && self.p.use_bud {
-            if self.bud_tok < 1.0 {
-                return false;
-            }
-            self.bud_tok -= 1.0;
-        }
-        let lat_ms = self.order_lat(v, t_dec, false);
-        self.taker_infl[v][k] = true;
-        self.taker_pend_yes[v] += if k == 0 { qty } else { -qty };
-        self.in_flight[v] += 1;
-        self.taker_stat.att[v] += 1;
-        self.seq += 1;
-        self.heap.push(Ev {
-            t: t_dec + lat_ms,
-            seq: self.seq,
-            kind: 18 + v as i64,
-            k,
-            act: tag_how,
-            px: limit_px,
-            sz: qty,
-            t_dec,
-            fee_mult,
-            depth_frac,
-            ttl_ms: deplete_ttl_ms,
-        });
-        true
-    }
-
-    /// Walk opposing bid levels at `cur[v]` to BUY token `k` as strict IOC up to `limit_px`,
-    /// deducting 15s-TTL consumed L2 liquidity and exact live venue taker fees.
-    fn walk_ioc_buy(
-        &mut self, v: usize, k: usize, row: usize, need: f64, limit_px: f64,
-        fee_mult: f64, depth_frac: f64, t_now: i64, deplete_ttl_ms: i64,
-    ) -> (f64, f64, f64, f64) {
-        if need <= EPS {
-            return (0.0, 0.0, 0.0, 0.0);
-        }
-        let lv = self.f.lv[v];
-        let o = row * lv;
-        let opp_px = &self.f.px[v][1 - k][o..o + lv];
-        let opp_sz = &self.f.sz[v][1 - k][o..o + lv];
-        let mut rem = need;
-        let mut cost_ex = 0.0;
-        let mut fees = 0.0;
-        let cons = &mut self.taker_consumed[v][k];
-        for j in 0..lv {
-            if rem <= EPS {
-                break;
-            }
-            let op = opp_px[j];
-            let osz = opp_sz[j];
-            if !op.is_finite() || op <= 0.0 || !osz.is_finite() || osz <= 0.0 {
-                continue;
-            }
-            let ask_p = rnd(1.0 - op, 1e4);
-            if !(0.01..=0.99).contains(&ask_p) {
-                continue;
-            }
-            if ask_p > limit_px + EPS {
-                break;
-            }
-            let key = (ask_p * 10_000.0).round() as i64;
-            let mut used = 0.0;
-            if let Some(&(u_prev, t_prev)) = cons.get(&key) {
-                if t_now - t_prev < deplete_ttl_ms {
-                    used = u_prev;
-                } else {
-                    cons.remove(&key);
-                }
-            }
-            let avail = osz * depth_frac - used;
-            if avail <= EPS {
-                continue;
-            }
-            let tk = mn(rem, avail);
-            let f_sh = if v == 0 { pf_taker_fee(ask_p, fee_mult) } else { pm_taker_fee(ask_p, fee_mult) };
-            cost_ex += tk * ask_p;
-            fees += tk * f_sh;
-            rem -= tk;
-            cons.insert(key, (used + tk, t_now));
-        }
-        let filled = need - rem;
-        if filled <= EPS {
-            return (0.0, 0.0, 0.0, 0.0);
-        }
-        let eff_px = (cost_ex + fees) / filled;
-        (filled, cost_ex, fees, eff_px)
-    }
-
-    /// A future-L2 Taker IOC reaches venue `v` at `e.t`.
-    fn land_taker(&mut self, v: usize, e: Ev, out: &mut Out) -> Res<()> {
-        let (t_ev, k) = (e.t, e.k);
-        self.taker_infl[v][k] = false;
-        self.taker_pend_yes[v] -= if k == 0 { e.sz } else { -e.sz };
-        self.in_flight[v] = (self.in_flight[v] - 1).max(0);
-        let dt_l = t_ev - e.t_dec;
-        self.lat_ewma[v] = 0.75 * self.lat_ewma[v] + 0.25 * dt_l as f64;
-        self.lat_ring[v][(self.lat_ridx[v] & 7) as usize] = dt_l as f64;
-        self.lat_ridx[v] += 1;
-        self.lats[v].push(dt_l);
-
-        let cur = self.cur[v];
-        if cur < 0 || t_ev > self.p.hi_t {
-            return Ok(());
-        }
-        let (f, c_ex, fee_u, eff_px) = self.walk_ioc_buy(
-            v, k, cur as usize, e.sz, e.px, e.fee_mult, e.depth_frac, t_ev, e.ttl_ms,
-        );
-        if f >= self.p.min_size - EPS {
-            let n = out.n[v];
-            if n >= out.cap[v] {
-                return Err(format!("fill buffer of venue {v} too small (taker)"));
-            }
-            // SAFETY: `out`'s buffers hold `cap[v]` entries each (verified by `replay` contract)
-            unsafe {
-                *out.t[v].add(n) = t_ev;
-                *out.k[v].add(n) = k as i64;
-                *out.px[v].add(n) = eff_px;
-                *out.f[v].add(n) = f;
-                *out.how[v].add(n) = e.act;
-            }
-            out.n[v] = n + 1;
-            let tot_c = c_ex + fee_u;
-            self.spent[v] += tot_c;
-            self.cost[v][k] += tot_c;
-            self.pos[v][k] += f;
-            self.taker_stat.fills[v] += 1;
-            self.taker_stat.sh[v] += f;
-            self.taker_stat.fee[v] += fee_u;
-            match e.act {
-                HOW_TAKER_HEDGE => self.taker_stat.hedge_fills += 1,
-                HOW_TAKER_PAIR => self.taker_stat.pair_fills += 1,
-                _ => self.taker_stat.arb_fills += 1,
-            }
-            let pf_n = self.pos[0][0] - self.pos[0][1];
-            let pm_n = self.pos[1][0] - self.pos[1][1];
-            self.stat[G_MAX_ABS_NET] = mx(self.stat[G_MAX_ABS_NET], (pf_n + pm_n).abs());
-            if let Some((lt, lk)) = self.last_fill[1 - v] {
-                if lk == k && (t_ev - lt) <= 10_000 {
-                    self.stat[G_SAME_DIR] += 1.0;
-                } else if lk != k && (t_ev - lt) <= 60_000 {
-                    self.stat[G_OPP_DIR] += 1.0;
-                }
-            }
-            self.last_fill[v] = Some((t_ev, k));
-            self.sched(v, t_ev);
-            let t_seen = t_ev + self.sync_lag(t_ev);
-            self.push(t_seen, 12 + v as i64, 0, 0, if k == 0 { f } else { -f }, 0.0, 0);
-        }
-        Ok(())
-    }
-
-    /// Ask for a decision of venue `v` at `t_w` (once per time; nothing after the quoting window).
-    pub fn sched(&mut self, v: usize, t_w: i64) {
-        if t_w <= self.p.hi_t && self.wakes[v].insert(t_w) {
-            self.push(t_w, 14 + v as i64, 0, 0, 0.0, 0.0, 0);
-        }
-    }
-
-    fn is_bn_burst(&self, t_obs: i64) -> bool {
-        if self.p.use_mv {
-            let bi = bis(self.f.mv_t, t_obs) - 1;
-            if bi >= 0 && t_obs - self.f.mv_t[bi as usize] <= 3000 {
-                let th = if self.f.mv_thr.is_empty() { self.p.mv_bp } else { self.f.mv_thr[bi as usize] };
-                if self.f.mv_sig[bi as usize].abs() >= th {
-                    return true;
-                }
-            }
-        }
-        false
+    /// The row the deciding site had when the venue's clock stood at `t` (never later than `row`).
+    pub fn row_at(&self, v: usize, t: i64) -> Option<usize> {
+        self.f.t[v][..self.seen[self.site][v]].partition_point(|&x| x <= t).checked_sub(1)
     }
 
     #[inline]
-    fn slot_u(&self, which: usize, t_ms: i64) -> f64 {
-        self.f.u[which][((t_ms - self.p.t_ref).div_euclid(250) & (LAT_SLOTS as i64 - 1)) as usize]
+    fn check(&self, v: usize, row: usize) {
+        assert!(row < self.seen[self.site][v], "book row {row} of venue {v} has not reached site {}", self.site);
     }
 
-    /// How long an order or a cancel sent at `t_dec` takes to reach venue `vi`.
-    fn order_lat(&mut self, vi: usize, t_dec: i64, is_cancel: bool) -> i64 {
+    #[inline]
+    pub fn row_time(&self, v: usize, row: usize) -> i64 {
+        self.check(v, row);
+        self.f.t[v][row]
+    }
+
+    /// Best bids `[YES, NO]`; 0 for an empty side.
+    #[inline]
+    pub fn tops(&self, v: usize, row: usize) -> [f64; 2] {
+        self.check(v, row);
+        self.f.tops(v, row).map(|x| if x > 0.0 { x } else { 0.0 })
+    }
+
+    /// Prices and sizes of side `k`'s bids, best first.
+    #[inline]
+    pub fn bids(&self, v: usize, k: usize, row: usize) -> (&'a [f64], &'a [f64]) {
+        self.check(v, row);
+        self.f.side(v, k, row)
+    }
+
+    /// YES mid of a row, when both sides are quoted.
+    #[inline]
+    pub fn mid(&self, v: usize, row: usize) -> Option<f64> {
+        let a = self.tops(v, row);
+        (a[0] > 0.0 && a[1] > 0.0).then(|| 0.5 * (a[0] + (1.0 - a[1])))
+    }
+
+    /// The fair value (venue 1's YES mid) of a row, usable or not.
+    #[inline]
+    pub fn fair_raw(&self, row: usize) -> f64 {
+        self.check(1, row);
+        self.f.fyes[row]
+    }
+
+    /// The fair value the deciding site has now, if usable, and its row.
+    #[inline]
+    pub fn fair(&self) -> Option<(f64, usize)> {
+        self.usable(self.row(1)?, self.now - self.lag(1))
+    }
+
+    /// The fair value the deciding site had when venue 1's clock stood at `t`, if it was usable then.
+    pub fn fair_at(&self, t: i64) -> Option<f64> {
+        Some(self.usable(self.row_at(1, t)?, t)?.0)
+    }
+
+    #[inline]
+    fn usable(&self, row: usize, t: i64) -> Option<(f64, usize)> {
+        let x = self.f.fyes[row];
+        let ok = t - self.f.t[1][row] <= FAIR_MAX_AGE_MS
+            && !(self.f.fspr[row] > self.p.max_fair_spr + EPS)
+            && x >= self.p.mid_lo - EPS
+            && x <= 1.0 - self.p.mid_lo + EPS;
+        ok.then_some((x, row))
+    }
+
+    // ---- what the desk knows of its own business -------------------------------------------------------------------
+
+    /// Cost of the shares held on venue `v`.
+    #[inline]
+    pub fn spent(&self, v: usize) -> f64 {
+        self.cost[v][0] + self.cost[v][1]
+    }
+
+    #[inline]
+    pub fn avg_cost(&self, v: usize, tok: usize) -> f64 {
+        if self.pos[v][tok] > EPS { self.cost[v][tok] / self.pos[v][tok] } else { 0.0 }
+    }
+
+    /// Cash bound by quotes and orders that could still buy.
+    fn reserved(&self, v: usize) -> f64 {
+        let mut usd = 0.0;
+        for k in 0..2 {
+            if self.rest[v][k] && !self.rest_is_sell[v][k] {
+                usd += self.b[v][k] * self.s[v][k];
+            }
+            usd += self.infl_usd[v][k];
+            if let Some(o) = self.taker[v][k].filter(|o| !o.sell) {
+                usd += o.size * (o.limit + taker_fee(v, o.limit, o.fee_mult));
+            }
+        }
+        usd
+    }
+
+    /// Cash free for a new order; infinite without a cash limit.
+    pub fn free_cash(&self, v: usize) -> f64 {
+        mx(0.0, self.cash[v] - self.reserved(v))
+    }
+
+    /// Settled shares of `tok` that no order of ours is selling.
+    pub fn free_shares(&self, v: usize, tok: usize) -> f64 {
+        let k = 1 - tok;
+        let resting = if self.rest[v][k] && self.rest_is_sell[v][k] { self.s[v][k] } else { 0.0 };
+        let taking = self.taker[v][k].filter(|o| o.sell).map_or(0.0, |o| o.size);
+        mx(0.0, self.settled[v][tok] - resting - self.infl_sell[v][k] - taking)
+    }
+
+    /// The slowest of venue `v`'s last 8 round trips.
+    pub fn ring_max(&self, v: usize) -> f64 {
+        self.lat_ring[v].iter().fold(f64::MIN, |m, &x| mx(m, x))
+    }
+
+    /// Asks for a decision of venue `v` at `t` (ignored outside the quoting window).
+    pub fn sched(&mut self, v: usize, t: i64) {
+        let t = t.max(self.now + 1);
+        if t < self.p.hi_t {
+            let w = &mut self.wakes[v];
+            let i = w.partition_point(|&x| x > t);
+            if w.get(i) != Some(&t) {
+                w.insert(i, t);
+            }
+        }
+    }
+
+    // ---- latency --------------------------------------------------------------------------------------------------
+
+    fn push(&mut self, t: i64, v: usize, k: usize, what: What) {
+        self.seq += 1;
+        self.heap.push(Reverse(Ev { t, seq: self.seq, v: v as u8, k: k as u8, what }));
+    }
+
+    fn is_burst(&mut self) -> bool {
+        if !self.p.use_mv {
+            return false;
+        }
+        self.mv_n = advance(self.w.mv_t, self.mv_n, self.now);
+        let Some(i) = self.mv_n.checked_sub(1) else { return false };
+        let thr = if self.w.mv_thr.is_empty() { self.p.mv_bp } else { self.w.mv_thr[i] };
+        self.now - self.w.mv_t[i] <= 3000 && self.w.mv_sig[i].abs() >= thr
+    }
+
+    #[inline]
+    fn slot_u(&self, which: usize, slots_on: i64) -> f64 {
+        let slot = (self.now - self.p.t_ref).div_euclid(SLOT_MS) + slots_on;
+        self.w.u[which][(slot & (LAT_SLOTS as i64 - 1)) as usize]
+    }
+
+    /// Round trip of an order or a cancel sent now to venue `v`.
+    fn order_lat(&mut self, v: usize, is_cancel: bool) -> i64 {
         if !self.p.lat_heavy {
-            return self.p.scalar[vi];
+            return self.p.scalar[v];
         }
-        let burst = self.is_bn_burst(t_dec);
-        let u = self.slot_u(vi, t_dec);
-        let hedge_ms = self.p.c_hedge[vi];
-        let bn_sh = self.p.bn_sh;
-        if is_cancel && hedge_ms > 0 {
-            let add = if burst { bn_sh * 0.5 } else { 0.0 };
-            let emp1 = interp(mn(0.998, u + add), self.f.lat_q, self.f.lat_ms);
-            let u2 = self.slot_u(vi, t_dec + 1_999_750);
-            let emp2 = interp(mn(0.998, u2 + add), self.f.lat_q, self.f.lat_ms);
-            let (l1, l2) = if vi == 0 {
-                (self.p.pf_base + emp1, hedge_ms as f64 + (self.p.pf_base + emp2))
-            } else {
-                (self.p.pm_scale * emp1, hedge_ms as f64 + (self.p.pm_scale * emp2))
-            };
-            let v = mn(l1, l2).round_ties_even() as i64;
-            return v.min(6500).max(10);
-        }
-        let q_cnt = self.in_flight[vi].min(4);
-        let u_eff = mn(0.998, u + self.p.q_sh * q_cnt as f64 + if burst { bn_sh } else { 0.0 });
-        let emp_ms = interp(u_eff, self.f.lat_q, self.f.lat_ms);
-        let raw_lat = if vi == 0 { self.p.pf_base + emp_ms } else { self.p.pm_scale * emp_ms };
-        let hol_wait = (self.gw_busy[vi] - t_dec).max(0);
-        let total_lat = raw_lat.round_ties_even() as i64 + hol_wait;
-        self.gw_busy[vi] = self.gw_busy[vi].max(t_dec) + self.p.hol;
-        total_lat.min(6500).max(10)
+        let burst = if self.is_burst() { self.p.bn_sh } else { 0.0 };
+        let draw = |c: &Self, u: f64| {
+            let ms = interp(mn(0.998, u), c.w.q, c.w.ms);
+            if v == 0 { c.p.pf_base + ms } else { c.p.pm_scale * ms }
+        };
+        let u = self.slot_u(v, 0);
+        let ms = if is_cancel && self.p.c_hedge[v] > 0 {
+            // a second copy over its own connection goes out `c_hedge` later; the faster one counts
+            let first = draw(self, u + 0.5 * burst);
+            let second = draw(self, self.slot_u(v, HEDGE_SLOTS) + 0.5 * burst);
+            mn(first, self.p.c_hedge[v] as f64 + second).round_ties_even() as i64
+        } else {
+            let first = draw(self, u + self.p.q_sh * self.in_flight[v].min(4) as f64 + burst);
+            let wait = (self.gw_busy[v] - self.now).max(0);
+            self.gw_busy[v] = self.gw_busy[v].max(self.now) + self.p.hol;
+            first.round_ties_even() as i64 + wait
+        };
+        ms.clamp(10, 6500)
     }
 
-    /// How long one venue's fill takes to become visible at the other.
-    fn sync_lag(&self, t: i64) -> i64 {
+    /// How long news takes from one site to the other.
+    fn sync_lag(&mut self) -> i64 {
         if !self.p.lat_heavy {
             return self.p.sync_scalar;
         }
-        let burst = self.is_bn_burst(t);
-        let u = mx(1e-6, 1.0 - self.slot_u(2, t));
-        let jit = -self.p.sync_jit * u.ln() * if burst { 1.35 } else { 1.0 };
+        let u = mx(1e-6, 1.0 - self.slot_u(2, 0));
+        let jit = -self.p.sync_jit * u.ln() * if self.is_burst() { 1.35 } else { 1.0 };
         mn(self.p.sync_base + jit, 1200.0).round_ties_even() as i64
     }
 
-    /// The slowest of venue `vi`'s last 8 round trips.
-    pub fn ring_max(&self, vi: usize) -> f64 {
-        let mut m = self.lat_ring[vi][0];
-        for j in 1..8 {
-            if self.lat_ring[vi][j] > m {
-                m = self.lat_ring[vi][j];
-            }
+    /// The answer to an order is back after `wire` ms.
+    fn answered(&mut self, v: usize, wire: i64) {
+        let x = wire as f64;
+        self.in_flight[v] -= 1;
+        self.lat_ewma[v] = 0.75 * self.lat_ewma[v] + 0.25 * x;
+        self.lat_ring[v][self.lats[v].len() & 7] = x;
+        self.lats[v].push(wire);
+    }
+
+    // ---- orders ---------------------------------------------------------------------------------------------------
+
+    fn bud_refill(&mut self) {
+        let dt = self.now - self.bud_t;
+        if dt > 0 {
+            self.bud_tok = mn(self.p.bud_cap, self.bud_tok + dt as f64 * self.p.bud_rate);
+            self.bud_t = self.now;
         }
-        m
     }
 
-    /// The fair value (venue 1's YES mid) as known at `t_f`: `(usable, value, book row)`.
-    pub fn fair_obs(&self, t_f: i64) -> (bool, f64, i64) {
-        let idx = bis(self.f.t[1], t_f) - 1;
-        if idx >= 0
-            && t_f - self.f.t[1][idx as usize] <= 60_000
-            && !(self.f.fspr[idx as usize] > self.p.max_fair_spr + EPS)
-        {
-            let val = self.f.fyes[idx as usize];
-            if val.is_finite() && self.p.mid_lo - EPS <= val && val <= 1.0 - self.p.mid_lo + EPS {
-                return (true, val, idx);
-            }
-        }
-        (false, 0.0, idx)
+    fn bud_wait(&mut self, v: usize) {
+        self.stat.budget_waits += 1;
+        self.sched(v, self.now + (((1.0 - self.bud_tok) / self.p.bud_rate).ceil() as i64).max(1));
     }
 
-    /// Best bids `[YES, NO]` of venue `v` at book row `row`.
-    #[inline]
-    pub fn tops(&self, v: usize, row: usize) -> [f64; 2] {
-        let o = row * self.f.lv[v];
-        [self.f.px[v][0][o], self.f.px[v][1][o]]
-    }
-
-    fn bud_wait(&self, t_dec: i64) -> i64 {
-        let w = ((1.0 - self.bud_tok) / self.p.bud_rate).ceil() as i64;
-        t_dec + w.max(1)
-    }
-
-    /// An order or a cancel reaches venue `v`.
-    fn land(&mut self, v: usize, e: Ev) {
-        let (t_ev, k) = (e.t, e.k);
-        let hi_t = self.p.hi_t;
-        let tick = self.p.tick;
-        self.infl[v][k] = false;
-        self.cinfl[v][k] = false;
-        self.in_flight[v] = (self.in_flight[v] - 1).max(0);
-        let dt_l = t_ev - e.t_dec;
-        self.lat_ewma[v] = 0.75 * self.lat_ewma[v] + 0.25 * dt_l as f64;
-        self.lat_ring[v][(self.lat_ridx[v] & 7) as usize] = dt_l as f64;
-        self.lat_ridx[v] += 1;
-        self.lats[v].push(dt_l);
-        let prev_r = self.rest[v][k];
-        if self.rest[v][k] {
-            self.rest[v][k] = false;
-            self.stat[G_MOVES + v] += 1.0;
-        }
-        if e.act == ACT_CANCEL {
-            if self.p.resched_after_cancel[v] && t_ev + self.p.replace_ms[v] <= hi_t {
-                self.sched(v, t_ev + self.p.replace_ms[v]);
-            }
+    /// Cuts `size` to what cash or settled shares allow; 0 when that is under the minimum.
+    fn afford(&mut self, v: usize, k: usize, size: f64, usd_per_share: f64, sell: bool) -> f64 {
+        let room = if sell {
+            floor_shares(self.free_shares(v, 1 - k))
+        } else if self.cash[v].is_finite() {
+            floor_shares(self.free_cash(v) / usd_per_share)
         } else {
-            let cur = self.cur[v];
-            if cur >= 0 && e.sz >= self.p.min_size - EPS {
-                let cur = cur as usize;
-                let lv = self.f.lv[v];
-                let o = self.f.px[v][1 - k][cur * lv];
-                let opp = if o > 0.0 { o } else { 0.0 };
-                let ask = if opp > 0.0 { rnd(1.0 - opp, 1e4) } else { 1.0 };
-                let px_f = if e.px >= ask - EPS { rnd(mn(e.px, ask - tick), 1e4) } else { e.px };
-                if px_f >= tick - EPS {
-                    self.b[v][k] = px_f;
-                    self.s[v][k] = e.sz;
-                    self.q0[v][k] = e.sz;
-                    self.a[v][k] = level_size(self.f.px[v][k], self.f.sz[v][k], lv, cur, px_f);
-                    self.rest[v][k] = true;
-                    self.trest[v][k] = t_ev.max(self.p.lo_t);
-                    self.stat[G_JOINS + v] += 1.0;
+            return size;
+        };
+        if room >= size - EPS {
+            return size;
+        }
+        self.stat.cash_waits[v] += 1;
+        if room >= self.p.min_size - EPS { room } else { 0.0 }
+    }
+
+    fn note_peak_cash(&mut self, v: usize) {
+        self.stat.peak_cash[v] = mx(self.stat.peak_cash[v], self.spent_net[v] + self.reserved(v));
+    }
+
+    /// Sends a taker order on `(v, k)`. False when one is under way, the budget is empty or it cannot be paid.
+    pub fn take(&mut self, v: usize, k: usize, mut o: Taker) -> bool {
+        if self.taker_infl[v][k] || (v == 0 && self.p.use_bud && self.bud_tok < 1.0) {
+            return false;
+        }
+        o.size = self.afford(v, k, o.size, o.limit + taker_fee(v, o.limit, o.fee_mult), o.sell);
+        if o.size < self.p.min_size - EPS {
+            return false;
+        }
+        if v == 0 && self.p.use_bud {
+            self.bud_tok -= 1.0;
+        }
+        let wire = self.order_lat(v, false);
+        self.taker[v][k] = Some(o);
+        self.taker_infl[v][k] = true;
+        self.taker_pend_yes[v] += if k == 0 { o.size } else { -o.size };
+        self.in_flight[v] += 1;
+        self.stat.taker_att[v] += 1;
+        self.note_peak_cash(v);
+        self.push(self.now + wire + self.p.taker_hold[v], v, k, What::Take { wire });
+        true
+    }
+
+    fn cancel(&mut self, v: usize, k: usize, must_go: bool) {
+        if !self.rest[v][k] {
+            self.stat.bad_actions += 1;
+            return;
+        }
+        if v == 0 && self.p.use_bud {
+            if !must_go && self.bud_tok < 1.0 {
+                self.bud_wait(v);
+                return;
+            }
+            if must_go || (self.now - self.bud_last_rm) as f64 >= self.p.bud_batch {
+                self.bud_last_rm = self.now;
+                self.bud_tok = mx(self.p.bud_floor, self.bud_tok - 1.0);
+            }
+        }
+        let wire = self.order_lat(v, true);
+        self.infl[v][k] = true;
+        self.cinfl[v][k] = true;
+        self.in_flight[v] += 1;
+        self.push(self.now + wire, v, k, What::Cancel { wire });
+    }
+
+    fn place(&mut self, v: usize, k: usize, px: f64, size: f64, sell: bool) {
+        if self.rest[v][k] || size < self.p.min_size - EPS || !(self.p.tick - EPS..=1.0 - self.p.tick + EPS).contains(&px) {
+            self.stat.bad_actions += 1;
+            return;
+        }
+        if v == 0 && self.p.use_bud && self.bud_tok < 1.0 {
+            self.bud_wait(v);
+            return;
+        }
+        let size = self.afford(v, k, size, px, sell);
+        if size <= 0.0 {
+            return;
+        }
+        if v == 0 && self.p.use_bud {
+            self.bud_tok -= 1.0;
+        }
+        let wire = self.order_lat(v, false);
+        self.infl[v][k] = true;
+        if sell {
+            self.infl_sell[v][k] = size;
+        } else {
+            self.infl_usd[v][k] = px * size;
+        }
+        self.in_flight[v] += 1;
+        self.note_peak_cash(v);
+        self.push(self.now + wire, v, k, What::Place { wire, px, size, sell });
+    }
+
+    /// The last book row of venue `v` at or before now, as the venue has it.
+    fn mkt_row(&mut self, v: usize) -> Option<usize> {
+        self.mkt_rows[v] = advance(self.f.t[v], self.mkt_rows[v], self.now);
+        self.mkt_rows[v].checked_sub(1)
+    }
+
+    /// Whether an order that has just reached the venue is paid for. The desk may have counted on cash or shares that a
+    /// fill it has not heard of yet took.
+    fn covered(&mut self, v: usize, k: usize, size: f64, usd_per_share: f64, sell: bool) -> bool {
+        let bound = |k: usize| Some(self.mkt[v][k]).filter(|q| q.on && q.sell == sell);
+        let ok = if sell {
+            self.settled[v][1 - k] - self.unheard_sold[v][k] - bound(k).map_or(0.0, |q| q.left) >= size - EPS
+        } else {
+            let quotes: f64 = (0..2).filter_map(bound).map(|q| q.px * q.left).sum();
+            self.cash[v] - self.unheard_usd[v] - quotes >= size * usd_per_share - EPS
+        };
+        self.stat.cash_waits[v] += !ok as i64;
+        ok
+    }
+
+    fn placed(&mut self, v: usize, k: usize, px: f64, size: f64, sell: bool) {
+        self.infl_usd[v][k] = 0.0;
+        self.infl_sell[v][k] = 0.0;
+        if !self.covered(v, k, size, px, sell) {
+            self.due[v] = true;
+            return;
+        }
+        let row = self.mkt_row(v);
+        let opp = row.map_or(0.0, |r| self.f.tops(v, r)[1 - k]);
+        if opp > 0.0 && px >= rnd(1.0 - opp, 1e4) - EPS {
+            self.stat.rejects[v] += 1;
+            self.due[v] = true;
+            return;
+        }
+        let ahead = row.map_or(0.0, |r| {
+            let (p, s) = self.f.side(v, k, r);
+            level_size(p, s, px)
+        });
+        self.next_id += 1;
+        self.mkt[v][k] = Quote { on: true, sell, id: self.next_id, px, left: size, ahead, row: row.map_or(0, |r| r + 1) };
+        self.qid[v][k] = self.next_id;
+        self.rest[v][k] = true;
+        self.rest_is_sell[v][k] = sell;
+        self.b[v][k] = px;
+        self.s[v][k] = size;
+        self.q0[v][k] = size;
+        self.stat.joins[v] += 1;
+    }
+
+    // ---- fills ----------------------------------------------------------------------------------------------------
+
+    /// Shares that left the queue without a print: a shown size at our price below the assumed queue caps it.
+    fn cap_queue(&mut self, k: usize) {
+        let (ts, from, to) = (self.f.t[0], self.last_print[k] + PRINT_TOL_MS, self.now - PRINT_TOL_MS);
+        let mut q = self.mkt[0][k];
+        q.row = advance(ts, q.row, from);
+        while q.row < ts.len() && ts[q.row] < to {
+            let (p, s) = self.f.side(0, k, q.row);
+            q.ahead = mn(q.ahead, level_size(p, s, q.px));
+            q.row += 1;
+        }
+        self.mkt[0][k] = q;
+    }
+
+    /// Print `i` of venue `v` against our quote on the side it hit.
+    fn print(&mut self, v: usize, i: usize) {
+        let (k, x, size) = (self.f.pr_k[v][i] as usize, self.f.pr_px[v][i], self.f.pr_q[v][i]);
+        if self.mkt[v][k].on {
+            if v == 0 && self.p.pf_bound {
+                self.cap_queue(k);
+            }
+            let q = &mut self.mkt[v][k];
+            let (f, how) = if x < q.px - EPS {
+                q.ahead = 0.0;
+                (mn(q.left, size), HOW_THROUGH)
+            } else if x <= q.px + EPS {
+                let over = size - q.ahead;
+                q.ahead = mx(0.0, -over);
+                (if over > EPS { mn(q.left, over) * self.p.q_cut[v] } else { 0.0 }, HOW_QUEUE)
+            } else {
+                (0.0, HOW_QUEUE)
+            };
+            if f > EPS {
+                q.left -= f;
+                q.on = q.left > EPS;
+                let Quote { id, px, sell, .. } = *q;
+                self.stat.sweeps[v] += self.cinfl[v][k] as i64;
+                self.fills[v].push(Fill { t: self.now, k, px, size: f, how });
+                self.traded(v, k, f);
+                let usd = f * if sell { 1.0 - px } else { px };
+                if sell {
+                    self.unheard_sold[v][k] += f;
+                } else {
+                    self.unheard_usd[v] += usd;
+                }
+                self.push(self.now + self.p.see[v][v], v, k, What::Filled { id, size: f, usd, sell });
+            }
+        }
+        if v == 0 {
+            self.last_print[k] = self.now;
+        }
+    }
+
+    /// Our true exposure after a fill, and how fills of the two venues follow each other.
+    fn traded(&mut self, v: usize, k: usize, f: f64) {
+        self.net[v] += if k == 0 { f } else { -f };
+        self.stat.max_abs_net = mx(self.stat.max_abs_net, (self.net[0] + self.net[1]).abs());
+        if let Some((t, side)) = self.last_fill[1 - v] {
+            if side == k && self.now - t <= 10_000 {
+                self.stat.same_dir += 1;
+            } else if side != k && self.now - t <= 60_000 {
+                self.stat.opp_dir += 1;
+            }
+        }
+        self.last_fill[v] = Some((self.now, k));
+    }
+
+    /// The desk books a fill it has just heard of and tells the other site. `usd`: paid, or received in a sale.
+    fn book(&mut self, v: usize, k: usize, f: f64, usd: f64, sell: bool) {
+        let (mut shares, mut cash) = (0.0, 0.0);
+        if sell {
+            let tok = 1 - k;
+            self.cost[v][tok] = mx(0.0, self.cost[v][tok] - self.avg_cost(v, tok) * f);
+            self.pos[v][tok] = mx(0.0, self.pos[v][tok] - f);
+            self.settled[v][tok] = mx(0.0, self.settled[v][tok] - f);
+            self.stat.sell_fills[v] += 1;
+            self.stat.sell_sh[v] += f;
+            cash = usd;
+        } else {
+            self.pos[v][k] += f;
+            self.cost[v][k] += usd;
+            self.cash[v] -= usd;
+            self.spent_net[v] += usd;
+            shares = f;
+        }
+        self.stat.turnover[v] += usd;
+        if self.p.settle_ms[v] > 0 {
+            self.push(self.now + self.p.settle_ms[v], v, k, What::Settled { shares, usd: cash });
+        } else {
+            self.settle(v, k, shares, cash);
+        }
+        self.due[v] = true;
+        let t = self.now + self.sync_lag();
+        self.push(t, v, k, What::PeerNet { yes: if k == 0 { f } else { -f } });
+    }
+
+    fn settle(&mut self, v: usize, k: usize, shares: f64, usd: f64) {
+        self.settled[v][k] += shares;
+        self.cash[v] += usd;
+        self.spent_net[v] -= usd;
+    }
+
+    /// Shares we recently took at price `key` of side `k`'s ask; the recorded book does not know they are gone.
+    fn used_at(&self, v: usize, k: usize, key: i64, keep_ms: i64) -> f64 {
+        self.used[v][k].iter().find(|x| x.0 == key && self.now - x.2 < keep_ms).map_or(0.0, |x| x.1)
+    }
+
+    /// Whether the best ask a strategy sees at `row` has too little left after our own recent takes.
+    pub fn ask_used_up(&self, v: usize, k: usize, row: usize, ask: f64, depth_frac: f64, keep_ms: i64) -> bool {
+        let used = self.used_at(v, k, price_key(ask), keep_ms);
+        used > 0.0 && self.bids(v, 1 - k, row).1[0] * depth_frac - used < self.p.min_size - EPS
+    }
+
+    /// Our taker order meets the book as it is after the venue's hold.
+    fn matched(&mut self, v: usize, k: usize) {
+        self.taker_infl[v][k] = false;
+        let Some(o) = self.taker[v][k].take() else { return };
+        self.taker_pend_yes[v] -= if k == 0 { o.size } else { -o.size };
+        let Some(row) = self.mkt_row(v) else { return };
+        if !self.covered(v, k, o.size, o.limit + taker_fee(v, o.limit, o.fee_mult), o.sell) {
+            return;
+        }
+        let now = self.now;
+        self.used[v][k].retain(|x| now - x.2 < o.deplete_ms);
+        let (px, sz) = self.f.side(v, 1 - k, row);
+        let (mut left, mut cost, mut fees) = (o.size, 0.0, 0.0);
+        for (&bid, &shown) in px.iter().zip(sz) {
+            if left <= EPS {
+                break;
+            }
+            if !(bid > 0.0 && shown > 0.0 && bid.is_finite() && shown.is_finite()) {
+                continue;
+            }
+            let ask = rnd(1.0 - bid, 1e4);
+            if ask > o.limit + EPS {
+                break;
+            }
+            let key = price_key(ask);
+            let f = mn(left, shown * o.depth_frac - self.used_at(v, k, key, o.deplete_ms));
+            if f <= EPS {
+                continue;
+            }
+            cost += f * ask;
+            fees += f * taker_fee(v, ask, o.fee_mult);
+            left -= f;
+            match self.used[v][k].iter_mut().find(|x| x.0 == key) {
+                Some(x) => (x.1, x.2) = (x.1 + f, now),
+                None => self.used[v][k].push((key, f, now)),
+            }
+        }
+        let f = o.size - left;
+        if f <= EPS {
+            return;
+        }
+        // buying token k at `ask` and selling token 1 - k at `1 - ask` are the same trade
+        let usd = if o.sell { f - cost - fees } else { cost + fees };
+        self.fills[v].push(Fill { t: now, k, px: (cost + fees) / f, size: f, how: o.tag });
+        self.stat.taker_fills[v] += 1;
+        self.stat.taker_sh[v] += f;
+        self.stat.taker_fee[v] += fees;
+        match o.tag {
+            HOW_TAKER_HEDGE | HOW_TAKER_SELL_TP => self.stat.hedge_fills += 1,
+            HOW_TAKER_PAIR => self.stat.pair_fills += 1,
+            _ => self.stat.arb_fills += 1,
+        }
+        self.traded(v, k, f);
+        self.book(v, k, f, usd, o.sell);
+    }
+
+    // ---- the clock ------------------------------------------------------------------------------------------------
+
+    fn arrive<S: Strategy>(&mut self, s: &mut S, e: Ev) {
+        let (v, k) = (e.v as usize, e.k as usize);
+        let rested = self.rest[v][k];
+        match e.what {
+            What::Place { wire, px, size, sell } => {
+                self.answered(v, wire);
+                self.infl[v][k] = false;
+                self.placed(v, k, px, size, sell);
+                self.due[v] |= self.dirty[v][k] || self.now < self.hold[v][k];
+            }
+            What::Cancel { wire } => {
+                self.answered(v, wire);
+                self.infl[v][k] = false;
+                self.cinfl[v][k] = false;
+                self.stat.moves[v] += self.mkt[v][k].on as i64;
+                self.mkt[v][k].on = false;
+                self.rest[v][k] = false;
+                if self.p.resched_after_cancel[v] {
+                    self.due[v] |= self.p.replace_ms[v] == 0;
+                    self.sched(v, self.now + self.p.replace_ms[v]);
                 }
             }
-            if (self.dirty[v][k] || t_ev < self.hold[v][k]) && t_ev <= hi_t {
-                self.sched(v, t_ev);
+            What::Take { wire } => {
+                self.answered(v, wire);
+                self.matched(v, k);
+            }
+            What::Filled { id, size, usd, sell } => {
+                if sell {
+                    self.unheard_sold[v][k] -= size;
+                } else {
+                    self.unheard_usd[v] -= usd;
+                }
+                if self.rest[v][k] && self.qid[v][k] == id {
+                    self.s[v][k] -= size;
+                    self.rest[v][k] = self.s[v][k] > EPS;
+                }
+                self.book(v, k, size, usd, sell);
+            }
+            What::PeerNet { yes } => {
+                self.net_seen[v] += yes;
+                s.on_net(v, yes);
+                self.due[1 - v] = true;
+            }
+            What::PeerRest { on } => self.rest_seen[v][k] = on,
+            What::Settled { shares, usd } => {
+                self.settle(v, k, shares, usd);
+                self.due[v] = true;
             }
         }
-        if self.p.relay_rest[v] && self.rest[v][k] != prev_r {
-            let t_seen = t_ev + self.sync_lag(t_ev);
-            let r = self.rest[v][k];
-            self.push(t_seen, 16 + v as i64, k, r as i64, 0.0, 0.0, 0);
+        let rests = self.rest[v][k];
+        if self.p.relay_rest[v] && rests != rested {
+            let t = self.now + self.sync_lag();
+            self.push(t, v, k, What::PeerRest { on: rests });
         }
     }
 
-    /// A print against venue `v`'s resting quote on side `k`: `Some((price, size, how))` when it fills.
-    fn on_print(&mut self, v: usize, t: i64, k: usize, x: f64, q: f64) -> Option<(f64, f64, i64)> {
-        let hi_t = self.p.hi_t;
-        if !self.rest[v][k] || t < self.trest[v][k] || t > hi_t {
-            return None;
+    /// One decision of venue `v`: venue 0 needs both books, venue 1 its own.
+    fn decide<S: Strategy>(&mut self, s: &mut S, v: usize) {
+        let t = self.now;
+        self.site = v;
+        for u in 0..2 {
+            self.seen[v][u] = advance(self.f.t[u], self.seen[v][u], t - self.p.see[v][u]);
         }
-        let b = self.b[v][k];
-        let (f, how);
-        if x < b - EPS {
-            f = mn(self.s[v][k], q);
-            how = HOW_THROUGH;
-            self.a[v][k] = 0.0;
-        } else if (x - b).abs() <= EPS {
-            if self.a[v][k] >= q - EPS {
-                self.a[v][k] -= q;
-                return None;
+        if self.seen[v][v] == 0 || self.seen[v][1] == 0 {
+            return;
+        }
+        self.stat.decisions[v] += 1;
+        if v == 0 && self.p.use_bud {
+            self.bud_refill();
+        }
+        s.begin(self, v, t);
+        for k in 0..2 {
+            self.dirty[v][k] = self.infl[v][k];
+            if self.infl[v][k] {
+                continue;
             }
-            f = mn(self.s[v][k], q - self.a[v][k]) * self.p.q_cut[v];
-            how = HOW_QUEUE;
-            self.a[v][k] = 0.0;
-        } else {
-            return None;
-        }
-        if !(f > EPS) {
-            return None;
-        }
-        if self.cinfl[v][k] {
-            self.stat[G_SWEEPS + v] += 1.0;
-        }
-        self.spent[v] += b * f;
-        self.cost[v][k] += b * f;
-        self.pos[v][k] += f;
-        self.s[v][k] -= f;
-        if self.s[v][k] < self.p.min_size - EPS {
-            self.rest[v][k] = false;
-            if self.p.relay_rest[v] {
-                let t_seen = t + self.sync_lag(t);
-                self.push(t_seen, 16 + v as i64, k, 0, 0.0, 0.0, 0);
-            }
-        }
-        let pf_n = self.pos[0][0] - self.pos[0][1];
-        let pm_n = self.pos[1][0] - self.pos[1][1];
-        self.stat[G_MAX_ABS_NET] = mx(self.stat[G_MAX_ABS_NET], (pf_n + pm_n).abs());
-        if let Some((lt, lk)) = self.last_fill[1 - v] {
-            if lk == k && (t - lt) <= 10_000 {
-                self.stat[G_SAME_DIR] += 1.0;
-            } else if lk != k && (t - lt) <= 60_000 {
-                self.stat[G_OPP_DIR] += 1.0;
-            }
-        }
-        self.last_fill[v] = Some((t, k));
-        if t <= hi_t {
-            self.sched(v, t);
-            let t_seen = t + self.sync_lag(t);
-            self.push(t_seen, 12 + v as i64, 0, 0, if k == 0 { f } else { -f }, 0.0, 0);
-        }
-        Some((b, f, how))
-    }
-}
-
-/// One decision of venue `v`: venue 0 needs both books, venue 1 its own.
-fn decide<S: Strategy>(c: &mut Core, s: &mut S, v: usize, t: i64) {
-    if !c.p.enabled[v] || c.cur[v] < 0 || c.cur[1] < 0 {
-        return;
-    }
-    let use_bud = c.p.use_bud && v == 0;
-    if use_bud {
-        let dt = t as f64 - c.bud_t;
-        if dt > 0.0 {
-            c.bud_tok = mn(c.p.bud_cap, c.bud_tok + dt * c.p.bud_rate);
-            c.bud_t = t as f64;
-        }
-    }
-    s.begin(c, v, t);
-    for k in 0..2usize {
-        if c.infl[v][k] {
-            c.dirty[v][k] = true;
-            continue;
-        }
-        c.dirty[v][k] = false;
-        let act = s.side(c, v, k, t);
-        if c.trace_cap > 0 {
-            if c.n_trace < c.trace_cap {
+            let act = s.side(self, v, k, t);
+            if let Some(tr) = &mut self.trace {
                 let (code, px, size) = match act {
                     Action::Keep => (0.0, 0.0, 0.0),
-                    Action::Cancel { must_go: true } => (1.0, 0.0, 0.0),
-                    Action::Cancel { must_go: false } => (2.0, 0.0, 0.0),
+                    Action::Cancel { must_go } => (if must_go { 1.0 } else { 2.0 }, 0.0, 0.0),
                     Action::Place { px, size } => (3.0, px, size),
+                    Action::PlaceSell { px, size } => (4.0, px, size),
                 };
-                // SAFETY: the caller of `set_trace` owns `trace_cap` rows
-                unsafe {
-                    let r = std::slice::from_raw_parts_mut(c.trace.add(c.n_trace * 6), 6);
-                    r.copy_from_slice(&[t as f64, v as f64, k as f64, code, px, size]);
-                }
+                tr.push([t as f64, v as f64, k as f64, code, px, size]);
             }
-            c.n_trace += 1;
+            match act {
+                Action::Keep => {}
+                Action::Cancel { must_go } => self.cancel(v, k, must_go),
+                Action::Place { px, size } => self.place(v, k, px, size, false),
+                Action::PlaceSell { px, size } => self.place(v, k, px, size, true),
+            }
         }
-        match act {
-            Action::Keep => {}
-            Action::Cancel { must_go } => {
-                if !c.rest[v][k] {
-                    c.stat[G_BAD_ACTIONS] += 1.0;
-                    continue;
-                }
-                if use_bud {
-                    if !must_go && c.bud_tok < 1.0 {
-                        c.stat[G_BUDGET_WAITS] += 1.0;
-                        let tw = c.bud_wait(t);
-                        c.sched(v, tw);
-                        continue;
-                    }
-                    if t as f64 - c.bud_last_rm >= c.p.bud_batch || must_go {
-                        c.bud_last_rm = t as f64;
-                        c.bud_tok = mx(c.p.bud_floor, c.bud_tok - 1.0);
-                    }
-                }
-                let lat_ms = c.order_lat(v, t, true);
-                c.infl[v][k] = true;
-                c.cinfl[v][k] = true;
-                c.in_flight[v] += 1;
-                c.push(t + lat_ms, 10 + v as i64, k, ACT_CANCEL, 0.0, 0.0, t);
+    }
+
+    /// Decision times of venue `v` known beforehand: its touch moves, venue 0's fair value moves by half a tick, the
+    /// caller's and the strategy's own triggers, both ends of the window.
+    fn plan<S: Strategy>(&self, s: &S, v: usize, asked: &[i64]) -> Vec<i64> {
+        let (lo, hi) = (self.p.lo_t, self.p.hi_t);
+        if !self.p.enabled[v] {
+            return Vec::new();
+        }
+        let mut out = vec![lo, hi];
+        out.extend_from_slice(asked);
+        let mut last = [f64::NAN; 2];
+        for (i, &t) in self.f.t[v].iter().enumerate() {
+            let tops = self.f.tops(v, i);
+            if tops != last {
+                out.push(t + self.p.see[v][v]);
+                last = tops;
             }
-            Action::Place { px, size } => {
-                if c.rest[v][k] {
-                    c.stat[G_BAD_ACTIONS] += 1.0;
-                    continue;
+        }
+        if v == 0 {
+            let mut last = f64::NAN;
+            for (&t, &x) in self.f.t[1].iter().zip(self.f.fyes) {
+                let step = (x / (self.p.tick * 0.5)).round_ties_even();
+                if step != last {
+                    out.push(t + self.p.see[0][1]);
+                    last = step;
                 }
-                if use_bud {
-                    if c.bud_tok < 1.0 {
-                        c.stat[G_BUDGET_WAITS] += 1.0;
-                        let tw = c.bud_wait(t);
-                        c.sched(v, tw);
-                        continue;
+            }
+        }
+        s.wakes(v, &mut out);
+        out.retain(|t| (lo..=hi).contains(t));
+        out.sort(); // stable sort: the parts are sorted runs, which it merges
+        out.dedup();
+        out
+    }
+
+    fn busy(&self) -> bool {
+        !self.heap.is_empty() || (0..2).any(|v| self.mkt[v].iter().any(|q| q.on))
+    }
+
+    /// Replays the round. At `hi_t` every quote is cancelled; prints still hit it until the cancel lands.
+    fn run<S: Strategy>(&mut self, s: &mut S, asked: [&[i64]; 2]) {
+        let plan = [self.plan(s, 0, asked[0]), self.plan(s, 1, asked[1])];
+        let prints = self.f.pr_t;
+        let (mut next_plan, mut next_print) = ([0usize; 2], [0usize; 2]);
+        loop {
+            let mut t = self.heap.peek().map_or(i64::MAX, |e| e.0.t);
+            for v in 0..2 {
+                let firsts = [prints[v].get(next_print[v]), plan[v].get(next_plan[v]), self.wakes[v].last()];
+                t = firsts.into_iter().flatten().fold(t, |m, &x| m.min(x));
+            }
+            if t == i64::MAX || (t > self.p.hi_t && !self.busy()) {
+                break;
+            }
+            self.now = t;
+            for v in 0..2 {
+                while prints[v].get(next_print[v]) == Some(&t) {
+                    self.print(v, next_print[v]);
+                    next_print[v] += 1;
+                }
+            }
+            while self.heap.peek().is_some_and(|e| e.0.t <= t) {
+                let e = self.heap.pop().unwrap().0;
+                self.arrive(s, e);
+            }
+            for v in 0..2 {
+                if plan[v].get(next_plan[v]) == Some(&t) {
+                    next_plan[v] += 1;
+                    self.due[v] = true;
+                }
+                if self.wakes[v].last() == Some(&t) {
+                    self.wakes[v].pop();
+                    self.due[v] = true;
+                }
+                if std::mem::take(&mut self.due[v]) && self.p.enabled[v] && t < self.p.hi_t {
+                    self.decide(s, v);
+                }
+            }
+            if t >= self.p.hi_t {
+                for (v, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    if self.rest[v][k] && !self.infl[v][k] {
+                        self.cancel(v, k, true);
                     }
-                    c.bud_tok -= 1.0;
                 }
-                let lat_ms = c.order_lat(v, t, false);
-                c.infl[v][k] = true;
-                c.cinfl[v][k] = false;
-                c.in_flight[v] += 1;
-                c.push(t + lat_ms, 10 + v as i64, k, ACT_PLACE, px, size, t);
+            }
+        }
+        self.stat.end_abs_net = (self.net[0] + self.net[1]).abs();
+        for v in 0..2 {
+            self.stat.end_gross_sh[v] = self.pos[v][0] + self.pos[v][1];
+            if !self.lats[v].is_empty() {
+                self.stat.p99_lat[v] = p99(&mut self.lats[v]);
             }
         }
     }
 }
 
-fn dyn_event<S: Strategy>(c: &mut Core, s: &mut S, e: Ev, out: &mut Out) -> Res<()> {
-    match e.kind {
-        10 | 11 => c.land((e.kind - 10) as usize, e),
-        12 | 13 => {
-            let from = (e.kind - 12) as usize;
-            c.net_seen[from] += e.px;
-            s.on_net(c, from, e.px);
-            if c.p.enabled[1 - from] && e.t <= c.p.hi_t {
-                decide(c, s, 1 - from, e.t);
-            }
-        }
-        14 | 15 => {
-            let v = (e.kind - 14) as usize;
-            c.wakes[v].remove(&e.t);
-            decide(c, s, v, e.t);
-        }
-        16 | 17 => c.rest_seen[(e.kind - 16) as usize][e.k] = e.act != 0,
-        18 | 19 => c.land_taker((e.kind - 18) as usize, e, out)?,
-        _ => {}
-    }
-    Ok(())
+fn price_key(px: f64) -> i64 {
+    (px * 10_000.0).round() as i64
 }
 
 /// `np.percentile(lats, 99)` (linear method).
 fn p99(v: &mut [i64]) -> f64 {
     v.sort_unstable();
-    let n = v.len();
-    let vi = (n - 1) as f64 * 0.99;
-    let lo = vi.floor();
-    let g = vi - lo;
-    let lo = lo as usize;
-    let a = v[lo] as f64;
-    let b = v[if lo + 1 < n { lo + 1 } else { lo }] as f64;
-    let d = b - a;
-    if g >= 0.5 {
-        b - d * (1.0 - g)
-    } else {
-        a + d * g
-    }
+    let at = (v.len() - 1) as f64 * 0.99;
+    let lo = at.floor() as usize;
+    let (a, b, g) = (v[lo] as f64, v[(lo + 1).min(v.len() - 1)] as f64, at - at.floor());
+    if g >= 0.5 { b - (b - a) * (1.0 - g) } else { a + (b - a) * g }
 }
 
-/// Replays the round: book rows, prints and scheduled decisions of both venues merged by time (at equal times:
-/// venue 0 book, venue 1 book, venue 0 print, venue 1 print, venue 0 decision, venue 1 decision), with orders
-/// landing and wake-ups in between.
-///
-/// # Safety
-/// `out`'s buffers must hold `cap` entries each.
-pub unsafe fn replay<S: Strategy>(c: &mut Core, s: &mut S, out: &mut Out) -> Res<()> {
-    if c.f.t[0].is_empty() || c.f.t[1].is_empty() {
-        return Ok(());
+/// Replays the round described by `a` with strategy `s`. Fills go to the caller's buffers `o_pf_*` / `o_pm_*`, their
+/// numbers to `n_fills`, the decision trace to `trace` / `n_trace`; the counters are returned.
+pub fn run_engine<S: Strategy>(a: &Args, s: &mut S) -> Res<Stats> {
+    let p = EP::from_args(a)?;
+    let mut c = Core::new(Feed::from_args(a)?, Wire::from_args(a, &p)?, p);
+    c.trace = a.has("trace").then(Vec::new);
+    if !c.f.t[0].is_empty() && !c.f.t[1].is_empty() {
+        c.run(s, [a.i64s("pf_dec_t")?, a.i64s("pm_dec_t")?]);
     }
-    let streams = [c.f.t[0], c.f.t[1], c.f.pr_t[0], c.f.pr_t[1], c.f.dec_t[0], c.f.dec_t[1]];
-    let mut ev: Vec<(i64, u8, u32)> = Vec::with_capacity(streams.iter().map(|x| x.len()).sum());
-    for (kind, ts) in streams.iter().enumerate() {
-        ev.extend(ts.iter().enumerate().map(|(i, &t)| (t, kind as u8, i as u32)));
+    for (v, pre) in ["o_pf", "o_pm"].iter().enumerate() {
+        let f = &c.fills[v];
+        a.put_i64(&format!("{pre}_t"), f.iter().map(|x| x.t))?;
+        a.put_i64(&format!("{pre}_k"), f.iter().map(|x| x.k as i64))?;
+        a.put_f64(&format!("{pre}_px"), f.iter().map(|x| x.px))?;
+        a.put_f64(&format!("{pre}_f"), f.iter().map(|x| x.size))?;
+        a.put_i64(&format!("{pre}_how"), f.iter().map(|x| x.how))?;
     }
-    ev.sort_by_key(|e| (e.0, e.1)); // stable: equal (time, kind) keep their order
-    for &(t, evk, i) in &ev {
-        let i = i as usize;
-        while let Some(top) = c.heap.peek() {
-            if top.t > t {
-                break;
-            }
-            let e = c.heap.pop().unwrap();
-            dyn_event(c, s, e, out)?;
-        }
-        match evk {
-            0 => {
-                c.cur[0] = i as i64;
-                if c.p.pf_bound {
-                    for k in 0..2usize {
-                        if c.rest[0][k] && c.a[0][k] > 0.0 && c.f.quiet[k][i] != 0 {
-                            let ls = level_size(c.f.px[0][k], c.f.sz[0][k], c.f.lv[0], i, c.b[0][k]);
-                            c.a[0][k] = mn(c.a[0][k], ls);
-                        }
-                    }
-                }
-            }
-            1 => c.cur[1] = i as i64,
-            2 | 3 => {
-                let v = (evk - 2) as usize;
-                let side = c.f.pr_k[v][i] as usize;
-                if let Some((b, f, how)) = c.on_print(v, t, side, c.f.pr_px[v][i], c.f.pr_q[v][i]) {
-                    let n = out.n[v];
-                    if n >= out.cap[v] {
-                        return Err(format!("fill buffer of venue {v} too small"));
-                    }
-                    *out.t[v].add(n) = t;
-                    *out.k[v].add(n) = side as i64;
-                    *out.px[v].add(n) = b;
-                    *out.f[v].add(n) = f;
-                    *out.how[v].add(n) = how;
-                    out.n[v] = n + 1;
-                }
-            }
-            4 => decide(c, s, 0, t),
-            _ => decide(c, s, 1, t),
-        }
+    a.put_i64("n_fills", c.fills.iter().map(|f| f.len() as i64))?;
+    if let Some(tr) = &c.trace {
+        a.put_f64("trace", tr.iter().flatten().copied())?;
+        a.put_i64("n_trace", [tr.len() as i64].into_iter())?;
     }
-    c.stat[G_END_ABS_NET] = ((c.pos[0][0] - c.pos[0][1]) + (c.pos[1][0] - c.pos[1][1])).abs();
-    for v in 0..2 {
-        if !c.lats[v].is_empty() {
-            let mut l = std::mem::take(&mut c.lats[v]);
-            c.stat[G_P99_LAT + v] = p99(&mut l);
-        }
-    }
-    Ok(())
-}
-
-/// The whole call for a strategy, also returning engine-tracked future-L2 taker IOC telemetry.
-///
-/// # Safety
-/// As `Args::new`.
-pub unsafe fn run_engine_with_taker<S: Strategy>(a: &Args, s: &mut S) -> Res<([f64; N_G], TakerStat)> {
-    let ep = EP::from_args(a)?;
-    let feed = Feed::from_args(a, &ep)?;
-    let mut core = Core::new(feed, ep);
-    let (tr, tr_len) = a.out_f64("trace")?;
-    core.set_trace(tr, (tr_len / 6) as i64);
-    let mut out = Out::from_args(a)?;
-    replay(&mut core, s, &mut out)?;
-    let (nf, nf_len) = a.out_i64("n_fills")?;
-    if nf_len < 2 {
-        return Err("`n_fills` buffer (2 integers) missing".into());
-    }
-    *nf = out.n[0] as i64;
-    *nf.add(1) = out.n[1] as i64;
-    let (nt, nt_len) = a.out_i64("n_trace")?;
-    if nt_len > 0 {
-        *nt = core.n_trace as i64;
-    }
-    Ok((core.stat, core.taker_stat))
-}
-
-/// The whole call for a strategy: settings, market data and buffers from `a`, the replay, the fill counts and the
-/// trace count back into `n_fills` / `n_trace`. Returns the engine counters.
-///
-/// # Safety
-/// As `Args::new`.
-pub unsafe fn run_engine<S: Strategy>(a: &Args, s: &mut S) -> Res<[f64; N_G]> {
-    Ok(run_engine_with_taker(a, s)?.0)
+    Ok(c.stat)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn taker_fee_schedules_match_exchange_rules() {
-        assert!((pf_taker_fee(0.50, 1.0) - 0.010).abs() < 1e-12);
-        assert!((pf_taker_fee(0.20, 1.0) - 0.004).abs() < 1e-12);
-        assert!((pf_taker_fee(0.80, 1.25) - 0.005).abs() < 1e-12);
-        assert!((pm_taker_fee(0.50, 1.0) - 0.0175).abs() < 1e-12);
-        assert!((pm_taker_fee(0.20, 1.0) - 0.0112).abs() < 1e-12);
-        assert!((pm_taker_fee(0.50, 1.25) - 0.021875).abs() < 1e-12);
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;
