@@ -63,7 +63,7 @@ pub fn floor_shares(x: f64) -> f64 {
 }
 
 /// What a strategy wants for one side of one venue.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Action {
     Keep,
     /// Pull the resting quote. `must_go = false` is a re-price, which waits when the order budget is empty.
@@ -75,7 +75,7 @@ pub enum Action {
 }
 
 /// An order that takes what it finds up to `limit` and drops the rest.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Taker {
     /// highest price per share of token `k`; for a sale of token `1 - k`, one minus the lowest
     pub limit: f64,
@@ -419,6 +419,7 @@ impl Stats {
 }
 
 /// Engine state. A strategy reads it through the methods below, each of which answers for the deciding site only.
+#[derive(Clone)]
 pub struct Core<'a> {
     f: Feed<'a>,
     w: Wire<'a>,
@@ -444,10 +445,11 @@ pub struct Core<'a> {
     taker_infl: [[bool; 2]; 2],
     taker_pend_yes: [f64; 2],
     /// venue v's resting flags and signed YES net as the other site knows them, and when the last news from venue
-    /// v's site gets there
+    /// v's site gets there (plus `peer_rx_t`: strictly causal timestamp when the peer last actually received news).
     rest_seen: [[bool; 2]; 2],
     net_seen: [f64; 2],
     sync_last: [i64; 2],
+    peer_rx_t: [i64; 2],
 
     // the desk's books
     cash: [f64; 2],
@@ -512,6 +514,7 @@ impl<'a> Core<'a> {
             rest_seen: [[false; 2]; 2],
             net_seen: [0.0; 2],
             sync_last: [NEG; 2],
+            peer_rx_t: [NEG; 2],
             bud_tok: p.bud_cap,
             lat_ewma: lat0,
             in_flight: [0, 0],
@@ -695,6 +698,31 @@ impl<'a> Core<'a> {
     #[inline]
     pub fn net_seen(&self, from: usize) -> f64 {
         self.net_seen[self.peer(from)]
+    }
+
+    /// Strictly causal timestamp when this site last received a fill/rest sync message from `from` (`NEG` if none).
+    #[inline]
+    pub fn peer_rx_time(&self, from: usize) -> i64 {
+        self.peer_rx_t[self.peer(from)]
+    }
+
+    /// Venue 0's configured order-budget cap.
+    #[inline]
+    pub fn bud_cap(&self) -> f64 {
+        self.own(0);
+        self.p.bud_cap
+    }
+
+    /// Net cash currently spent (buys minus settled sale proceeds) on venue `v`.
+    #[inline]
+    pub fn spent_net(&self, v: usize) -> f64 {
+        self.spent_net[self.own(v)]
+    }
+
+    /// Configured cash cap on venue `v` (`0.0` means unlimited).
+    #[inline]
+    pub fn cash_cap(&self, v: usize) -> f64 {
+        self.p.cash[self.own(v)]
     }
 
     /// No quoting on side `k` before `t`. An order that lands inside the hold wakes the venue.
@@ -1235,11 +1263,15 @@ impl<'a> Core<'a> {
             }
             What::PeerNet { k: pk, size, usd, sell, yes } => {
                 self.net_seen[v] += yes;
+                self.peer_rx_t[v] = self.now;
                 s.on_net(v, yes);
                 s.on_peer_fill(v, pk as usize, size, usd, sell);
                 self.due[1 - v] = true;
             }
-            What::PeerRest { on } => self.rest_seen[v][k] = on,
+            What::PeerRest { on } => {
+                self.rest_seen[v][k] = on;
+                self.peer_rx_t[v] = self.now;
+            }
             What::Settled { shares, usd } => {
                 self.settle(v, k, shares, usd);
                 self.due[v] = true;
@@ -1383,6 +1415,367 @@ impl<'a> Core<'a> {
             }
         }
     }
+
+    /// Lightweight clone for a CRN counterfactual branch: drops historical fills, latencies and trace so all
+    /// accumulated fills and peak cash in the clone reflect strictly `[t0, t_end]`.
+    fn clone_for_branch(&self) -> Self {
+        let mut c = self.clone();
+        c.fills = Default::default();
+        c.lats = [Vec::new(), Vec::new()];
+        c.trace = None;
+        for v in 0..2 {
+            c.stat.peak_cash[v] = c.spent_net[v] + c.reserved(v);
+            c.stat.taker_fee[v] = 0.0;
+            c.stat.mk_sell_sh[v] = 0.0;
+        }
+        c
+    }
+
+    /// Exchange-truth YES mid on venue `v` at `self.now` (strictly `<= self.now`, never looks into the future).
+    fn mkt_mid_now(&mut self, v: usize) -> (f64, bool) {
+        if let Some(row) = self.mkt_row(v) {
+            let a = self.f.tops(v, row);
+            if a[0] > 0.0 && a[1] > 0.0 {
+                return (0.5 * (a[0] + (1.0 - a[1])), true);
+            }
+        }
+        if let Some(row1) = self.mkt_row(1) {
+            let fy = self.f.fyes[row1];
+            if fy.is_finite() && (0.0..=1.0).contains(&fy) {
+                return (fy, true);
+            }
+        }
+        (0.5, false)
+    }
+
+    /// Execute a single forced side action on `(v, k)` inside a CRN branch, obeying all engine physical constraints.
+    fn apply_branch_act(&mut self, v: usize, k: usize, act: BranchAct) {
+        self.site = v;
+        self.dirty[v][k] = self.infl[v][k];
+        match act {
+            BranchAct::Order(ord) => {
+                if self.infl[v][k] {
+                    return;
+                }
+                match ord {
+                    Action::Keep => {}
+                    Action::Cancel { must_go } => self.cancel(v, k, must_go),
+                    Action::Place { px, size } => self.place(v, k, px, size, false),
+                    Action::PlaceSell { px, size } => self.place(v, k, px, size, true),
+                }
+            }
+            BranchAct::Take(tk) => {
+                let _ = self.take(v, k, tk);
+            }
+            BranchAct::CancelAndTake(tk) => {
+                if self.rest[v][k] && !self.infl[v][k] {
+                    self.cancel(v, k, true);
+                }
+                let _ = self.take(v, k, tk);
+            }
+        }
+    }
+
+    /// Run a CRN branch from `(t0, v0)` up to `stop_t` (draining past `hi_t` identically to `Core::run` when
+    /// `stop_t >= self.p.hi_t`).
+    fn run_branch<S: Strategy>(
+        &mut self,
+        s: &mut S,
+        plan: &[Vec<i64>; 2],
+        mut next_plan: [usize; 2],
+        mut next_print: [usize; 2],
+        v0: usize,
+        forced: [BranchAct; 2],
+        pending_v1: bool,
+        stop_t: i64,
+    ) -> BranchOutcome {
+        let t0 = self.now;
+        self.site = v0;
+        self.stat.decisions[v0] += 1;
+        for k in 0..2 {
+            self.apply_branch_act(v0, k, forced[k]);
+        }
+        if pending_v1 {
+            if plan[1].get(next_plan[1]) == Some(&t0) {
+                next_plan[1] += 1;
+                self.due[1] = true;
+            }
+            if self.wakes[1].last() == Some(&t0) {
+                self.wakes[1].pop();
+                self.due[1] = true;
+            }
+            if std::mem::take(&mut self.due[1]) && self.p.enabled[1] && t0 < self.p.hi_t {
+                self.decide(s, 1);
+            }
+        }
+        if t0 >= self.p.hi_t {
+            for (v, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                if self.rest[v][k] && !self.infl[v][k] {
+                    self.cancel(v, k, true);
+                }
+            }
+        }
+
+        let stop_at_end = stop_t >= self.p.hi_t;
+        let prints = self.f.pr_t;
+        loop {
+            let mut t = self.heap.peek().map_or(i64::MAX, |e| e.0.t);
+            for v in 0..2 {
+                let firsts = [prints[v].get(next_print[v]), plan[v].get(next_plan[v]), self.wakes[v].last()];
+                t = firsts.into_iter().flatten().fold(t, |m, &x| m.min(x));
+            }
+            if t == i64::MAX {
+                break;
+            }
+            if !stop_at_end && t > stop_t {
+                self.now = stop_t;
+                break;
+            }
+            if stop_at_end && t > self.p.hi_t && !self.busy() {
+                break;
+            }
+            self.now = t;
+            for v in 0..2 {
+                while prints[v].get(next_print[v]) == Some(&t) {
+                    self.print(v, next_print[v]);
+                    next_print[v] += 1;
+                }
+            }
+            while self.heap.peek().is_some_and(|e| e.0.t <= t) {
+                let e = self.heap.pop().unwrap().0;
+                self.arrive(s, e);
+            }
+            for v in 0..2 {
+                if plan[v].get(next_plan[v]) == Some(&t) {
+                    next_plan[v] += 1;
+                    self.due[v] = true;
+                }
+                if self.wakes[v].last() == Some(&t) {
+                    self.wakes[v].pop();
+                    self.due[v] = true;
+                }
+                if std::mem::take(&mut self.due[v]) && self.p.enabled[v] && t < self.p.hi_t && (stop_at_end || t <= stop_t) {
+                    self.decide(s, v);
+                }
+            }
+            if t >= self.p.hi_t {
+                for (v, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    if self.rest[v][k] && !self.infl[v][k] {
+                        self.cancel(v, k, true);
+                    }
+                }
+            }
+        }
+
+        let (m0, ok0) = self.mkt_mid_now(0);
+        let (m1, ok1) = self.mkt_mid_now(1);
+        let mid_end = [m0, m1];
+        let mut out = BranchOutcome {
+            t_end: self.now,
+            mtm_pnl: [0.0; 2],
+            dq_yes: [0.0; 2],
+            end_net: self.net,
+            mid_end,
+            mid_valid: [ok0, ok1],
+            peak_cash: self.stat.peak_cash,
+            end_spent: self.spent_net,
+            fill_sh: [0.0; 2],
+            taker_fee: self.stat.taker_fee,
+            mk_sell_sh: self.stat.mk_sell_sh,
+            n_fills: [self.fills[0].len() as i64, self.fills[1].len() as i64],
+        };
+        const PF_MAKER_REBATE: f64 = 0.25 * 0.02; // Predict.fun maker rebate on min(px, 1 - px), matching score.py
+        for v in 0..2 {
+            let m = mid_end[v];
+            for fl in &self.fills[v] {
+                if fl.k == 0 {
+                    out.mtm_pnl[v] += fl.size * (m - fl.px);
+                    out.dq_yes[v] += fl.size;
+                } else {
+                    out.mtm_pnl[v] += fl.size * ((1.0 - m) - fl.px);
+                    out.dq_yes[v] -= fl.size;
+                }
+                if v == 0 && (fl.how == HOW_THROUGH || fl.how == HOW_QUEUE) {
+                    out.mtm_pnl[0] += PF_MAKER_REBATE * fl.size * mn(fl.px, 1.0 - fl.px);
+                }
+                out.fill_sh[v] += fl.size;
+            }
+        }
+        out
+    }
+
+    /// Replays the round while invoking `hook` right before each venue decision (after advancing `seen` and
+    /// refilling venue 0's budget). The hook receives an immutable `BranchPoint` so any number of CRN
+    /// counterfactual branches can be forked without perturbing the factual trajectory.
+    fn run_with_hook<S, H>(&mut self, s: &mut S, asked: [&[i64]; 2], hook: &mut H)
+    where
+        S: Strategy + Clone,
+        H: FnMut(&BranchPoint<'a, '_>, &mut S),
+    {
+        let plan = [self.plan(s, 0, asked[0]), self.plan(s, 1, asked[1])];
+        let prints = self.f.pr_t;
+        let (mut next_plan, mut next_print) = ([0usize; 2], [0usize; 2]);
+        loop {
+            let mut t = self.heap.peek().map_or(i64::MAX, |e| e.0.t);
+            for v in 0..2 {
+                let firsts = [prints[v].get(next_print[v]), plan[v].get(next_plan[v]), self.wakes[v].last()];
+                t = firsts.into_iter().flatten().fold(t, |m, &x| m.min(x));
+            }
+            if t == i64::MAX || (t > self.p.hi_t && !self.busy()) {
+                break;
+            }
+            self.now = t;
+            for v in 0..2 {
+                while prints[v].get(next_print[v]) == Some(&t) {
+                    self.print(v, next_print[v]);
+                    next_print[v] += 1;
+                }
+            }
+            while self.heap.peek().is_some_and(|e| e.0.t <= t) {
+                let e = self.heap.pop().unwrap().0;
+                self.arrive(s, e);
+            }
+            for v in 0..2 {
+                if plan[v].get(next_plan[v]) == Some(&t) {
+                    next_plan[v] += 1;
+                    self.due[v] = true;
+                }
+                if self.wakes[v].last() == Some(&t) {
+                    self.wakes[v].pop();
+                    self.due[v] = true;
+                }
+                if std::mem::take(&mut self.due[v]) && self.p.enabled[v] && t < self.p.hi_t {
+                    self.site = v;
+                    for u in 0..2 {
+                        self.seen[v][u] = advance(self.f.t[u], self.seen[v][u], t - self.p.see[v][u]);
+                    }
+                    if self.seen[v][v] == 0 || self.seen[v][1] == 0 {
+                        continue;
+                    }
+                    if v == 0 && self.p.use_bud {
+                        self.bud_refill();
+                    }
+                    let pending_v1 = v == 0
+                        && (self.due[1] || plan[1].get(next_plan[1]) == Some(&t) || self.wakes[1].last() == Some(&t));
+                    {
+                        let bp = BranchPoint {
+                            core: self,
+                            plan: &plan,
+                            next_plan,
+                            next_print,
+                            v0: v,
+                            t0: t,
+                            pending_v1,
+                        };
+                        hook(&bp, s);
+                    }
+                    self.stat.decisions[v] += 1;
+                    s.begin(self, v, t);
+                    for k in 0..2 {
+                        self.dirty[v][k] = self.infl[v][k];
+                        if self.infl[v][k] {
+                            continue;
+                        }
+                        let act = s.side(self, v, k, t);
+                        if let Some(tr) = &mut self.trace {
+                            let (code, px, size) = match act {
+                                Action::Keep => (0.0, 0.0, 0.0),
+                                Action::Cancel { must_go } => (if must_go { 1.0 } else { 2.0 }, 0.0, 0.0),
+                                Action::Place { px, size } => (3.0, px, size),
+                                Action::PlaceSell { px, size } => (4.0, px, size),
+                            };
+                            tr.push([t as f64, v as f64, k as f64, code, px, size]);
+                        }
+                        match act {
+                            Action::Keep => {}
+                            Action::Cancel { must_go } => self.cancel(v, k, must_go),
+                            Action::Place { px, size } => self.place(v, k, px, size, false),
+                            Action::PlaceSell { px, size } => self.place(v, k, px, size, true),
+                        }
+                    }
+                }
+            }
+            if t >= self.p.hi_t {
+                for (v, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    if self.rest[v][k] && !self.infl[v][k] {
+                        self.cancel(v, k, true);
+                    }
+                }
+            }
+        }
+        self.stat.end_abs_net = (self.net[0] + self.net[1]).abs();
+        for v in 0..2 {
+            self.stat.end_gross_sh[v] = self.pos[v][0] + self.pos[v][1];
+            if !self.lats[v].is_empty() {
+                self.stat.p99_lat[v] = p99(&mut self.lats[v]);
+            }
+        }
+    }
+}
+
+/// Forced action on one side of the focal venue at the root of a CRN counterfactual branch.
+#[derive(Clone, Copy, Debug)]
+pub enum BranchAct {
+    /// Post-only maker or cancel/keep action (`Action::Keep`, `Cancel`, `Place`, `PlaceSell`).
+    Order(Action),
+    /// Active taker order on `(v0, k)` leaving any resting quote untouched.
+    Take(Taker),
+    /// Cancel resting quote (if any and not in-flight) and fire a taker order on `(v0, k)`.
+    CancelAndTake(Taker),
+}
+
+/// Exact exchange-truth outcome of a CRN counterfactual branch over `[t0, t_end]`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BranchOutcome {
+    pub t_end: i64,
+    pub mtm_pnl: [f64; 2],
+    pub dq_yes: [f64; 2],
+    pub end_net: [f64; 2],
+    pub mid_end: [f64; 2],
+    pub mid_valid: [bool; 2],
+    pub peak_cash: [f64; 2],
+    pub end_spent: [f64; 2],
+    pub fill_sh: [f64; 2],
+    pub taker_fee: [f64; 2],
+    pub mk_sell_sh: [f64; 2],
+    pub n_fills: [i64; 2],
+}
+
+/// Immutable snapshot view right before venue `v0` executes its decision at `t0`.
+/// Any number of branches forked from the same `BranchPoint` share exact Common Random Numbers (CRN).
+pub struct BranchPoint<'a, 'p> {
+    core: &'p Core<'a>,
+    plan: &'p [Vec<i64>; 2],
+    next_plan: [usize; 2],
+    next_print: [usize; 2],
+    pub v0: usize,
+    pub t0: i64,
+    pending_v1: bool,
+}
+
+impl<'a, 'p> BranchPoint<'a, 'p> {
+    /// Borrow the strictly causal `Core` state as seen by site `v0` at `t0`.
+    #[inline]
+    pub fn core(&self) -> &Core<'a> {
+        self.core
+    }
+
+    /// Fork and evaluate a CRN counterfactual branch with forced bilateral actions `forced = [yes_act, no_act]`,
+    /// running `branch_strat` forward until `min(t0 + horizon_ms, hi_t)` (draining at `hi_t` if reached).
+    pub fn eval_branch<S: Strategy>(&self, mut branch_strat: S, forced: [BranchAct; 2], horizon_ms: i64) -> BranchOutcome {
+        let mut c = self.core.clone_for_branch();
+        let stop_t = self.t0.saturating_add(horizon_ms.max(1)).min(c.p.hi_t);
+        c.run_branch(
+            &mut branch_strat,
+            self.plan,
+            self.next_plan,
+            self.next_print,
+            self.v0,
+            forced,
+            self.pending_v1,
+            stop_t,
+        )
+    }
 }
 
 /// What the desk of venue `v` knows of its own venue; pairs are `[YES bid, NO bid]`.
@@ -1446,6 +1839,38 @@ pub fn run_engine<S: Strategy>(a: &Args, s: &mut S) -> Res<Stats> {
     c.trace = a.has("trace").then(Vec::new);
     if !c.f.t[0].is_empty() && !c.f.t[1].is_empty() {
         c.run(s, [a.i64s("pf_dec_t")?, a.i64s("pm_dec_t")?]);
+    }
+    for (v, pre) in ["o_pf", "o_pm"].iter().enumerate() {
+        let f = &c.fills[v];
+        a.put_i64(&format!("{pre}_t"), f.iter().map(|x| x.t))?;
+        a.put_i64(&format!("{pre}_k"), f.iter().map(|x| x.k as i64))?;
+        a.put_f64(&format!("{pre}_px"), f.iter().map(|x| x.px))?;
+        a.put_f64(&format!("{pre}_f"), f.iter().map(|x| x.size))?;
+        a.put_i64(&format!("{pre}_how"), f.iter().map(|x| x.how))?;
+    }
+    a.put_i64("n_fills", c.fills.iter().map(|f| f.len() as i64))?;
+    if let Some(tr) = &c.trace {
+        a.put_f64("trace", tr.iter().flatten().copied())?;
+        a.put_i64("n_trace", [tr.len() as i64].into_iter())?;
+    }
+    Ok(c.stat)
+}
+
+/// Replays the round described by `a` with strategy `s` and a CRN rollout hook invoked right before every
+/// decision (strictly non-perturbing to the factual trajectory).
+pub fn run_engine_with_rollout<S, H>(a: &Args, s: &mut S, mut hook: H) -> Res<Stats>
+where
+    S: Strategy + Clone,
+    H: FnMut(&BranchPoint<'_, '_>, &mut S),
+{
+    let p = EP::from_args(a)?;
+    let mut c = Core::new(Feed::from_args(a)?, Wire::from_args(a, &p)?, p);
+    if S::STRICT_PARAMS {
+        a.check_all_params_read()?;
+    }
+    c.trace = a.has("trace").then(Vec::new);
+    if !c.f.t[0].is_empty() && !c.f.t[1].is_empty() {
+        c.run_with_hook(s, [a.i64s("pf_dec_t")?, a.i64s("pm_dec_t")?], &mut hook);
     }
     for (v, pre) in ["o_pf", "o_pm"].iter().enumerate() {
         let f = &c.fills[v];

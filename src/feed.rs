@@ -34,6 +34,7 @@ pub(crate) fn sorted(ts: &[i64], what: &str) -> Res<()> {
 }
 
 /// Books and prints of both venues, borrowed from the caller. Side 0 holds YES bids, side 1 NO bids.
+#[derive(Clone, Copy)]
 pub(crate) struct Feed<'a> {
     /// book row times per venue; rows of `lv` levels, best first, per side
     pub t: [&'a [i64]; 2],
@@ -106,6 +107,7 @@ impl<'a> Feed<'a> {
 
 /// A strategy's own time series (signals, model outputs) with the lag at which each site sees it. Reads go by the
 /// deciding site's clock, which moves forward; a read for an earlier moment still gets only what was there then.
+#[derive(Clone)]
 pub struct Series<'a> {
     t: &'a [i64],
     lag: [i64; 2],

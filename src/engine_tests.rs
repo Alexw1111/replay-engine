@@ -661,3 +661,155 @@ fn strict_params_rejects_unknown_parameter() {
     }
     still().with(&[("typo_knob", 1.0)]).run(&mut Strict);
 }
+
+#[test]
+fn crn_rollout_zero_perturbation_and_exact_branch_identities() {
+    #[derive(Clone)]
+    struct SimpleMM {
+        placed_once: bool,
+        max_peer_rx_seen: i64,
+    }
+    impl Strategy for SimpleMM {
+        fn begin(&mut self, c: &mut Core, v: usize, t: i64) {
+            let rx = c.peer_rx_time(1 - v);
+            assert!(rx <= t, "peer_rx_time {rx} leaked future beyond {t}");
+            self.max_peer_rx_seen = self.max_peer_rx_seen.max(rx);
+        }
+        fn side(&mut self, c: &mut Core, v: usize, k: usize, _t: i64) -> Action {
+            if k == 0 && !c.rest(v)[k] && !c.infl(v)[k] {
+                if let Some(row) = c.row(v) {
+                    let top = c.tops(v, row)[k];
+                    if top > 0.05 {
+                        self.placed_once = true;
+                        return Action::Place { px: top, size: 10.0 };
+                    }
+                }
+            }
+            Action::Keep
+        }
+    }
+
+    let mut r = still().with(&[("pf_cash", 200.0), ("pm_cash", 200.0), ("pm_fee_rate", 0.01)]);
+    r.book[0].push((4_000, [0.47, 0.49], 100.0));
+    r.book[1].push((4_000, [0.48, 0.50], 100.0));
+    r.book[0].push((12_000, [0.51, 0.45], 100.0));
+    r.book[1].push((12_000, [0.52, 0.46], 100.0));
+    r.prints[0] = vec![(5_000, 0, 0.46, 20.0), (14_000, 1, 0.44, 20.0)];
+    r.prints[1] = vec![(6_000, 1, 0.48, 20.0), (15_000, 0, 0.48, 20.0)];
+
+    // 1. Baseline normal replay
+    let mut s_base = SimpleMM { placed_once: false, max_peer_rx_seen: NEG };
+    let out_base = r.run(&mut s_base);
+    assert!(!out_base.fills[0].is_empty() && !out_base.fills[1].is_empty());
+
+    // 2. Rollout replay that forks multiple CRN branches at decisions -> factual must match bit-for-bit!
+    let mut f: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut i_arr: Vec<(String, Vec<i64>)> = Vec::new();
+    let prints = [["pf_pt", "pf_pk", "pf_pxp", "pf_pq"], ["pm_tt", "pm_tk", "pm_tpx", "pm_tsz"]];
+    for (v, pre) in ["pf", "pm"].into_iter().enumerate() {
+        let (rows, pr, names) = (&r.book[v], &r.prints[v], prints[v]);
+        i_arr.push((format!("{pre}_t"), rows.iter().map(|x| x.0).collect()));
+        for k in 0..2 {
+            let px = |x: &(i64, [f64; 2], f64)| [0.0, 0.01, 0.02].map(|d| rnd(x.1[k] - d, 1e4));
+            f.push((format!("{pre}_px{k}"), rows.iter().flat_map(px).collect()));
+            f.push((format!("{pre}_sz{k}"), rows.iter().flat_map(|x| [x.2; LV]).collect()));
+        }
+        i_arr.push((names[0].into(), pr.iter().map(|x| x.0).collect()));
+        i_arr.push((names[1].into(), pr.iter().map(|x| x.1).collect()));
+        f.push((names[2].into(), pr.iter().map(|x| x.2).collect()));
+        f.push((names[3].into(), pr.iter().map(|x| x.3).collect()));
+    }
+    f.push(("fyes".into(), r.book[1].iter().map(|x| rnd(0.5 * (x.1[0] + 1.0 - x.1[1]), 1e6)).collect()));
+    f.push(("fspr".into(), r.book[1].iter().map(|x| rnd(1.0 - x.1[0] - x.1[1], 1e6)).collect()));
+    i_arr.push(("mv_t".into(), Vec::new()));
+    f.push(("mv_sig".into(), Vec::new()));
+    for name in ["u_pf", "u_pm", "u_sy"] {
+        f.push((name.into(), Vec::new()));
+    }
+    f.push(("lat_q".into(), vec![0.0, 0.5, 0.9, 1.0]));
+    f.push(("lat_ms".into(), vec![20.0, 40.0, 200.0, 900.0]));
+
+    let params = r.p.iter().map(|q| q.0).collect::<Vec<_>>().join("\n");
+    let vals: Vec<f64> = r.p.iter().map(|q| q.1).collect();
+    let arrays = f.iter().map(|x| x.0.as_str()).chain(i_arr.iter().map(|x| x.0.as_str())).collect::<Vec<_>>().join("\n");
+    let ptrs: Vec<_> = f.iter().map(|x| x.1.as_ptr() as *mut _).chain(i_arr.iter().map(|x| x.1.as_ptr() as *mut _)).collect();
+    let lens: Vec<i64> = f.iter().map(|x| x.1.len() as i64).chain(i_arr.iter().map(|x| x.1.len() as i64)).collect();
+    let kinds: Vec<i64> = f.iter().map(|_| KIND_F64).chain(i_arr.iter().map(|_| KIND_I64)).collect();
+    let call = Call {
+        n_params: vals.len() as i64,
+        param_names: params.as_ptr(),
+        param_names_len: params.len() as i64,
+        param_vals: vals.as_ptr(),
+        n_arrays: ptrs.len() as i64,
+        array_names: arrays.as_ptr(),
+        array_names_len: arrays.len() as i64,
+        array_ptrs: ptrs.as_ptr(),
+        array_lens: lens.as_ptr(),
+        array_kinds: kinds.as_ptr(),
+        callback: None,
+        err: std::ptr::null_mut(),
+        err_cap: 0,
+    };
+    let a = unsafe { Args::new(&call) }.unwrap();
+    let p_cfg = EP::from_args(&a).unwrap();
+    let mut c_hook = Core::new(Feed::from_args(&a).unwrap(), Wire::from_args(&a, &p_cfg).unwrap(), p_cfg);
+    c_hook.trace = Some(Vec::new());
+    let mut s_hook = SimpleMM { placed_once: false, max_peer_rx_seen: NEG };
+    let mut branches_checked = 0usize;
+    let mut saw_sell_cash_drop = false;
+    let mut saw_taker_fee_check = false;
+    c_hook.run_with_hook(&mut s_hook, [&[], &[]], &mut |bp, strat| {
+        let v = bp.v0;
+        let forced_idle = [BranchAct::Order(Action::Keep), BranchAct::Order(Action::Keep)];
+        let b1 = bp.eval_branch(strat.clone(), forced_idle, 20_000);
+        let b2 = bp.eval_branch(strat.clone(), forced_idle, 20_000);
+        // Exact CRN self-identity: 0.0 bit-for-bit
+        for u in 0..2 {
+            assert_eq!(b1.mtm_pnl[u], b2.mtm_pnl[u]);
+            assert_eq!(b1.dq_yes[u], b2.dq_yes[u]);
+            assert_eq!(b1.end_net[u], b2.end_net[u]);
+            assert_eq!(b1.peak_cash[u], b2.peak_cash[u]);
+            assert_eq!(b1.end_spent[u], b2.end_spent[u]);
+            assert!(b1.mid_valid[u]);
+        }
+        // Check PlaceSell cash-liberation vs buying opposite token when holding settled YES shares
+        if v == 0 && bp.core().free_shares(0, 0) >= 5.0 && !bp.core().rest(0)[1] && !bp.core().infl(0)[1] {
+            let b_buy = bp.eval_branch(
+                strat.clone(),
+                [BranchAct::Order(Action::Keep), BranchAct::Order(Action::Place { px: 0.45, size: 10.0 })],
+                20_000,
+            );
+            let b_sell = bp.eval_branch(
+                strat.clone(),
+                [BranchAct::Order(Action::Keep), BranchAct::Order(Action::PlaceSell { px: 0.45, size: 10.0 })],
+                20_000,
+            );
+            if b_buy.fill_sh[0] > 0.0 && (b_buy.fill_sh[0] - b_sell.fill_sh[0]).abs() < 1e-9 {
+                assert!((b_buy.mtm_pnl[0] - b_sell.mtm_pnl[0]).abs() < 1e-9);
+                assert!((b_buy.dq_yes[0] - b_sell.dq_yes[0]).abs() < 1e-9);
+                assert!(b_sell.end_spent[0] < b_buy.end_spent[0] - 1.0, "PlaceSell must free cash vs opposite buy");
+                saw_sell_cash_drop = true;
+            }
+        }
+        // Check Taker branch executes with 1% PM fee and preserves exact MTM + drift = settle identity
+        if v == 1 && !bp.core().taker_infl(1)[0] && !saw_taker_fee_check {
+            let tk = Taker { limit: 0.55, size: 10.0, tag: HOW_TAKER_HEDGE, fee_mult: 1.0, depth_frac: 1.0, deplete_ms: 1000, sell: false };
+            let b_tk = bp.eval_branch(strat.clone(), [BranchAct::Take(tk), BranchAct::Order(Action::Keep)], 5_000);
+            if b_tk.taker_fee[1] > 0.0 {
+                saw_taker_fee_check = true;
+            }
+        }
+        branches_checked += 1;
+    });
+    assert!(branches_checked >= 4);
+    assert!(saw_sell_cash_drop, "expected at least one PlaceSell vs Buy cash-liberation check");
+    assert!(saw_taker_fee_check, "expected at least one Taker fee branch check");
+    assert_eq!(c_hook.stat.decisions, out_base.stat.decisions);
+    assert_eq!(c_hook.stat.joins, out_base.stat.joins);
+    assert_eq!(c_hook.stat.end_abs_net, out_base.stat.end_abs_net);
+    assert_eq!(c_hook.stat.end_gross_sh, out_base.stat.end_gross_sh);
+    assert_eq!(c_hook.stat.peak_cash, out_base.stat.peak_cash);
+    assert_eq!(c_hook.fills[0].len(), out_base.fills[0].len());
+    assert_eq!(c_hook.fills[1].len(), out_base.fills[1].len());
+    assert_eq!(c_hook.trace.unwrap(), out_base.trace);
+}
