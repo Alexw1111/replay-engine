@@ -15,6 +15,7 @@ struct Round {
     prints: [Vec<(i64, i64, f64, f64)>; 2],
     moves: Vec<(i64, f64)>,
     u: [Vec<f64>; 3],
+    pm_lat: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 struct Out {
@@ -33,7 +34,7 @@ fn still() -> Round {
         ("pf_see", SEE[1][0] as f64), ("pm_local_see", SEE[1][1] as f64), ("pf_scalar", 100.0), ("pm_scalar", 100.0),
         ("sync_scalar", 180.0), ("t_ref", 1_000.0), ("pf_q_cut", 1.0), ("pm_q_cut", 1.0), ("pf_base", 20.0),
         ("pm_scale", 1.0), ("sync_base", 100.0), ("sync_jit", 40.0), ("q_sh", 0.01), ("bn_sh", 0.01), ("mv_bp", 2.0),
-        ("bud_rate", 0.002), ("bud_cap", 4.0),
+        ("bud_rate", 0.002), ("bud_cap", 4.0), ("pm_fee_rate", 0.07),
     ];
     for name in [
         "pf_taker_hold", "pm_taker_hold", "pf_replace_ms", "pm_replace_ms", "pf_resched", "pm_resched", "pf_relay_rest",
@@ -48,18 +49,23 @@ fn still() -> Round {
         prints: Default::default(),
         moves: Vec::new(),
         u: Default::default(),
+        pm_lat: None,
     }
 }
 
 impl Round {
     fn with(mut self, what: &[(&'static str, f64)]) -> Self {
         for &(name, x) in what {
-            self.p.iter_mut().find(|q| q.0 == name).unwrap().1 = x;
+            if let Some(q) = self.p.iter_mut().find(|q| q.0 == name) {
+                q.1 = x;
+            } else {
+                self.p.push((name, x));
+            }
         }
         self
     }
 
-    fn run(&self, s: &mut impl Strategy) -> Out {
+    fn run<S: Strategy>(&self, s: &mut S) -> Out {
         let mut f: Vec<(String, Vec<f64>)> = Vec::new();
         let mut i: Vec<(String, Vec<i64>)> = Vec::new();
         let prints = [["pf_pt", "pf_pk", "pf_pxp", "pf_pq"], ["pm_tt", "pm_tk", "pm_tpx", "pm_tsz"]];
@@ -85,6 +91,10 @@ impl Round {
         }
         f.push(("lat_q".into(), vec![0.0, 0.5, 0.9, 1.0]));
         f.push(("lat_ms".into(), vec![20.0, 40.0, 200.0, 900.0]));
+        if let Some((pq, pms)) = &self.pm_lat {
+            f.push(("pm_lat_q".into(), pq.clone()));
+            f.push(("pm_lat_ms".into(), pms.clone()));
+        }
 
         let params = self.p.iter().map(|q| q.0).collect::<Vec<_>>().join("\n");
         let vals: Vec<f64> = self.p.iter().map(|q| q.1).collect();
@@ -111,6 +121,9 @@ impl Round {
         let a = unsafe { Args::new(&call) }.unwrap();
         let p = EP::from_args(&a).unwrap();
         let mut c = Core::new(Feed::from_args(&a).unwrap(), Wire::from_args(&a, &p).unwrap(), p);
+        if S::STRICT_PARAMS {
+            a.check_all_params_read().unwrap();
+        }
         c.trace = Some(Vec::new());
         c.run(s, [&[], &[]]);
         let sent = [c.lats[0].len(), c.lats[1].len()];
@@ -516,4 +529,135 @@ fn news_between_the_sites_keeps_its_order() {
 #[should_panic(expected = "must be at least 1 ms")]
 fn an_order_cannot_be_answered_in_no_time() {
     still().with(&[("pf_scalar", 0.0)]).run(&mut one_quote(0, 0, 0.48, 20.0));
+}
+
+#[test]
+fn pm_fee_rate_changes_venue_one_taker_fee_only() {
+    let take_both = |r: &Round| {
+        let mut sent = [false; 2];
+        r.run(&mut By(|c: &mut Core, v: usize, k: usize, _| {
+            if k == 0 && !sent[v] {
+                sent[v] = c.take(v, 0, taker(0.55, 50.0));
+            }
+            Action::Keep
+        }))
+    };
+    // Baseline pm_fee_rate = 0.07; explicit 0.01 cuts venue 1 fee 7x while leaving venue 0 untouched
+    let def = take_both(&still());
+    let low = take_both(&still().with(&[("pm_fee_rate", 0.01)]));
+    assert!((def.stat.taker_fee[0] - 50.0 * 0.02 * 0.48).abs() < 1e-9);
+    assert!((low.stat.taker_fee[0] - def.stat.taker_fee[0]).abs() < 1e-9);
+    assert!((def.stat.taker_fee[1] - 50.0 * 0.07 * 0.51 * 0.49).abs() < 1e-9);
+    assert!((low.stat.taker_fee[1] - 50.0 * 0.01 * 0.51 * 0.49).abs() < 1e-9);
+    assert!((low.fills[1][0].px - (0.51 + 0.01 * 0.51 * 0.49)).abs() < 1e-9);
+}
+
+#[test]
+fn pm_lat_curve_overrides_venue_one_without_affecting_venue_zero() {
+    let mut base = still().with(&[("lat_heavy", 1.0), ("pf_base", 20.0), ("pm_scale", 1.0)]);
+    base.u = std::array::from_fn(|_| vec![0.5; LAT_SLOTS]);
+    let mut pl = base.clone();
+    pl.pm_lat = Some((vec![0.0, 0.5, 1.0], vec![11.0, 13.0, 45.0]));
+    let take_both = |r: &Round| {
+        let mut sent = [false; 2];
+        r.run(&mut By(|c: &mut Core, v: usize, k: usize, _| {
+            if k == 0 && !sent[v] {
+                sent[v] = c.take(v, 0, taker(0.55, 10.0));
+            }
+            Action::Keep
+        }))
+    };
+    let a = take_both(&base);
+    let b = take_both(&pl);
+    // Venue 0 unchanged (20 + 40 = 60ms); venue 1 drops from 40ms to 13ms
+    assert_eq!(a.fills[0][0].t, b.fills[0][0].t);
+    assert_eq!(a.fills[1][0].t - b.fills[1][0].t, 27);
+}
+
+#[test]
+fn on_fill_and_on_peer_fill_preserve_exact_cashflow_and_sell_split() {
+    struct Rec {
+        own: Vec<(usize, usize, f64, f64, bool, i64)>,
+        peer: Vec<(usize, usize, f64, f64, bool)>,
+        step: u8,
+    }
+    impl Strategy for Rec {
+        fn begin(&mut self, _: &mut Core, _: usize, _: i64) {}
+        fn side(&mut self, c: &mut Core, v: usize, k: usize, _: i64) -> Action {
+            if v == 0 && k == 0 && self.step == 0 && !c.rest(0)[0] {
+                self.step = 1;
+                return Action::Place { px: 0.48, size: 20.0 };
+            }
+            if v == 0 && k == 1 && self.step == 1 && c.free_shares(0, 0) >= 20.0 - EPS && !c.rest(0)[1] {
+                self.step = 2;
+                return Action::PlaceSell { px: 0.50, size: 20.0 };
+            }
+            Action::Keep
+        }
+        fn on_fill(&mut self, v: usize, k: usize, size: f64, usd: f64, sell: bool, how: i64) {
+            self.own.push((v, k, size, usd, sell, how));
+        }
+        fn on_peer_fill(&mut self, from: usize, k: usize, size: f64, usd: f64, sell: bool) {
+            self.peer.push((from, k, size, usd, sell));
+        }
+    }
+    let mut r = still();
+    r.prints[0] = vec![(5_000, 0, 0.47, 20.0), (10_000, 1, 0.49, 20.0)];
+    let mut rec = Rec { own: Vec::new(), peer: Vec::new(), step: 0 };
+    let out = r.run(&mut rec);
+    assert_eq!(rec.own.len(), 2);
+    assert_eq!(rec.peer.len(), 2);
+    // Buy 20 YES @ 0.48 -> usd=9.6, sell=false; sell 20 YES via k=1 PlaceSell px=0.50 (sell @ 0.50) -> usd=10.0, sell=true
+    assert!(!rec.own[0].4 && (rec.own[0].3 - 9.6).abs() < 1e-9);
+    assert!(rec.own[1].4 && (rec.own[1].3 - 10.0).abs() < 1e-9);
+    assert_eq!(rec.peer[0], (0, 0, 20.0, rec.own[0].3, false));
+    assert_eq!(rec.peer[1], (0, 1, 20.0, rec.own[1].3, true));
+    assert!((out.stat.mk_sell_sh[0] - 20.0).abs() < 1e-9 && out.stat.tk_sell_sh[0].abs() < 1e-9);
+}
+
+#[test]
+fn on_taker_done_reports_unfilled_and_filled_orders() {
+    struct TkRec {
+        sent_miss: bool,
+        sent_hit: bool,
+        done: Vec<(usize, usize, f64, f64, i64)>,
+    }
+    impl Strategy for TkRec {
+        fn begin(&mut self, _: &mut Core, _: usize, _: i64) {}
+        fn side(&mut self, c: &mut Core, v: usize, k: usize, t: i64) -> Action {
+            if v == 1 && k == 0 && !self.sent_miss {
+                // Ask is 0.51 -> limit 0.45 misses completely (filled = 0)
+                self.sent_miss = c.take(1, 0, Taker { limit: 0.45, size: 30.0, tag: HOW_TAKER_ARB, fee_mult: 1.0, depth_frac: 1.0, deplete_ms: 1000, sell: false });
+            } else if v == 1 && k == 0 && self.sent_miss && !self.sent_hit && t >= 2_000 {
+                // Ask is 0.51 -> limit 0.52 fills 30 shares
+                self.sent_hit = c.take(1, 0, Taker { limit: 0.52, size: 30.0, tag: HOW_TAKER_ARB, fee_mult: 1.0, depth_frac: 1.0, deplete_ms: 1000, sell: false });
+            }
+            Action::Keep
+        }
+        fn on_taker_done(&mut self, v: usize, k: usize, sent: f64, filled: f64, how: i64) {
+            self.done.push((v, k, sent, filled, how));
+        }
+    }
+    let mut r = still();
+    r.book[1].push((2_500, [0.49, 0.49], 100.0));
+    r.book[1].push((2_600, [0.48, 0.49], 100.0)); // touch move wakes venue 1 after 2_000
+    let mut rec = TkRec { sent_miss: false, sent_hit: false, done: Vec::new() };
+    r.run(&mut rec);
+    assert_eq!(rec.done.len(), 2, "{:?}", rec.done);
+    assert!((rec.done[0].2 - 30.0).abs() < 1e-9 && rec.done[0].3.abs() < 1e-9);
+    assert!((rec.done[1].2 - 30.0).abs() < 1e-9 && (rec.done[1].3 - 30.0).abs() < 1e-9);
+}
+
+#[test]
+#[should_panic(expected = "unknown/unread parameter(s)")]
+fn strict_params_rejects_unknown_parameter() {
+    struct Strict;
+    impl Strategy for Strict {
+        const STRICT_PARAMS: bool = true;
+        fn begin(&mut self, _: &mut Core, _: usize, _: i64) {}
+        fn side(&mut self, _: &mut Core, _: usize, _: usize, _: i64) -> Action {
+            Action::Keep
+        }
+    }
+    still().with(&[("typo_knob", 1.0)]).run(&mut Strict);
 }

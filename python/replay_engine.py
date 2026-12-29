@@ -175,8 +175,25 @@ class Library:
     def __init__(self, path: str):
         if not os.path.exists(path):
             raise FileNotFoundError(f"{path}: build it with `cargo build --release`")
+        self.path = str(Path(path).resolve())
         self._dll = C.CDLL(path)
         self._fns = {}
+        self._schema_hashes: dict[str, int] = {}
+
+    def schema_hash(self, symbol: str) -> int:
+        """Calls a zero-arg `extern "C" fn() -> u64` ABI parameter schema fingerprint exported by the library."""
+        got = self._schema_hashes.get(symbol)
+        if got is None:
+            try:
+                fn = getattr(self._dll, symbol)
+            except AttributeError as ex:
+                raise RuntimeError(
+                    f"{self.path} is stale (missing `{symbol}`); rebuild with `cargo build --release`"
+                ) from ex
+            fn.argtypes = []
+            fn.restype = C.c_uint64
+            got = self._schema_hashes[symbol] = int(fn())
+        return got
 
     def _fn(self, name: str, many: bool):
         fn = self._fns.get(name)
@@ -344,7 +361,7 @@ class Strategy:
 #   *_cash, *_settle_ms        cash per venue (0 = unlimited), time until bought shares can be sold and proceeds spent
 DEFAULTS = dict(
     tick=0.01, min_size=1.0, max_fair_spr=1.0, mid_lo=0.0, use_pf=1, use_pm=1, pf_q_cut=1.0, pm_q_cut=1.0,
-    pf_local_see=0, pm_see=0, pf_see=0, pm_local_see=0, pf_taker_hold=0, pm_taker_hold=0,
+    pf_local_see=0, pm_see=0, pf_see=0, pm_local_see=0, pf_taker_hold=0, pm_taker_hold=0, pm_fee_rate=0.07,
     pf_cash=0.0, pm_cash=0.0, pf_settle_ms=0, pm_settle_ms=0,
     pf_replace_ms=0, pm_replace_ms=0, pf_resched=1, pm_resched=1, pf_relay_rest=0, pm_relay_rest=0, pf_bound=0,
     use_bud=0, bud_rate=1.0, bud_cap=1.0, bud_floor=0.0, bud_batch=0.0,

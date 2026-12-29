@@ -2,6 +2,7 @@
 //! Everything is looked up by name, so the caller and a strategy only have to agree on names, never on a layout.
 
 use crate::engine::Stat;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -38,6 +39,7 @@ pub struct Call {
 pub struct Args<'a> {
     vals: &'a [f64],
     params: HashMap<&'a str, usize>,
+    read: Vec<Cell<bool>>,
     arrays: HashMap<&'a str, usize>,
     ptrs: &'a [*mut c_void],
     lens: &'a [i64],
@@ -65,9 +67,12 @@ impl<'a> Args<'a> {
     /// Every pointer in `c` must be valid for the length given with it, for the lifetime of the result.
     pub unsafe fn new(c: &'a Call) -> Res<Self> {
         let n = c.n_arrays.max(0) as usize;
+        let vals = if c.n_params > 0 { std::slice::from_raw_parts(c.param_vals, c.n_params as usize) } else { &[] };
+        let read = vec![Cell::new(false); vals.len()];
         Ok(Args {
-            vals: if c.n_params > 0 { std::slice::from_raw_parts(c.param_vals, c.n_params as usize) } else { &[] },
+            vals,
             params: names(c.param_names, c.param_names_len, c.n_params, "parameter")?,
+            read,
             arrays: names(c.array_names, c.array_names_len, c.n_arrays, "array")?,
             ptrs: if n > 0 { std::slice::from_raw_parts(c.array_ptrs, n) } else { &[] },
             lens: if n > 0 { std::slice::from_raw_parts(c.array_lens, n) } else { &[] },
@@ -78,9 +83,26 @@ impl<'a> Args<'a> {
 
     pub fn f(&self, name: &str) -> Res<f64> {
         match self.params.get(name) {
-            Some(&j) => Ok(self.vals[j]),
+            Some(&j) => {
+                self.read[j].set(true);
+                Ok(self.vals[j])
+            }
             None => Err(format!("missing parameter `{name}`")),
         }
+    }
+
+    /// Rejects any parameter passed by the caller that neither the engine nor the strategy read.
+    pub fn check_all_params_read(&self) -> Res<()> {
+        let mut unread: Vec<&str> = self
+            .params
+            .iter()
+            .filter_map(|(&name, &j)| (!self.read[j].get()).then_some(name))
+            .collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        unread.sort_unstable();
+        Err(format!("unknown/unread parameter(s) rejected by compiled library: {}", unread.join(", ")))
     }
 
     pub fn i(&self, name: &str) -> Res<i64> {
@@ -256,6 +278,35 @@ macro_rules! export {
             $crate::args::entry_many(calls, n, threads, |a| $run(a))
         }
     };
+}
+
+/// Deterministic 64-bit FNV-1a digest of sorted unique parameter names (used to catch stale `.so`/`.dll` ABI drift).
+pub fn param_schema_hash(mut names: Vec<String>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    names.sort();
+    names.dedup();
+    let mut h = FNV_OFFSET;
+    for name in names {
+        for &b in name.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h ^= b'\n' as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+/// Converts an `index!` constant list (`F_PF_SIZE` -> `pf_size`, with optional prefix) into its exact parameter names.
+pub fn dense_param_names(consts: &[&str], prefix: &str) -> Vec<String> {
+    consts
+        .iter()
+        .map(|c| {
+            let key = c[c.find('_').map_or(0, |j| j + 1)..].to_ascii_lowercase();
+            if prefix.is_empty() { key } else { format!("{prefix}_{key}") }
+        })
+        .collect()
 }
 
 /// Sequential `usize` constants plus the list of their names, for parameters a strategy reads by index in its
