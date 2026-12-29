@@ -618,6 +618,41 @@ impl<'a> Core<'a> {
         self.usable(self.row(1)?, self.now - self.lag(1))
     }
 
+    /// Physical liveness of venue `v`'s book feed at the deciding site (distinct from `fair()`'s
+    /// quoting bounds `[mid_lo, 1 - mid_lo]` and spread cap).
+    ///
+    /// Returns `(feed_alive, mark_mid)`: true whenever the latest observed row is within `FAIR_MAX_AGE_MS`
+    /// and carries at least one valid side (two-sided finite mid, or exact mirror-symmetric one-sided extreme mark).
+    #[inline]
+    pub fn book_feed_status(&self, v: usize) -> (bool, Option<f64>) {
+        let Some(row) = self.row(v) else {
+            return (false, None);
+        };
+        let t = self.now - self.lag(v);
+        if t - self.f.t[v][row] > FAIR_MAX_AGE_MS {
+            return (false, None);
+        }
+        if v == 1 {
+            let x = self.f.fyes[row];
+            if x.is_finite() {
+                return (true, Some(x));
+            }
+        }
+        let tp = self.f.tops(v, row);
+        match (tp[0] > 0.0, tp[1] > 0.0) {
+            (true, true) => (true, Some(0.5 * (tp[0] + (1.0 - tp[1])))),
+            (true, false) => (true, Some(0.5 * (tp[0] + 1.0))),
+            (false, true) => (true, Some(0.5 * (1.0 - tp[1]))),
+            (false, false) => (false, None),
+        }
+    }
+
+    /// Physical liveness of venue 1's fair-value book feed at the deciding site.
+    #[inline]
+    pub fn fair_feed_status(&self) -> (bool, Option<f64>) {
+        self.book_feed_status(1)
+    }
+
     /// The fair value the deciding site had when venue 1's clock stood at `t`, if it was usable then.
     pub fn fair_at(&self, t: i64) -> Option<f64> {
         Some(self.usable(self.row_at(1, t)?, t)?.0)
