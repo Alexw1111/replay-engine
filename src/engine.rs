@@ -101,12 +101,22 @@ pub trait Strategy {
     fn side(&mut self, c: &mut Core, v: usize, k: usize, t: i64) -> Action;
     /// Venue `v`'s desk has just booked its own fill (`usd`: paid on buy, received on sell; `how`: `HOW_*`).
     fn on_fill(&mut self, _v: usize, _k: usize, _size: f64, _usd: f64, _sell: bool, _how: i64) {}
+    /// Timestamped own-fill hook (`t` is exact booking timestamp `self.now`).
+    #[allow(clippy::too_many_arguments)]
+    fn on_fill_at(&mut self, _t: i64, v: usize, k: usize, size: f64, usd: f64, sell: bool, how: i64) {
+        self.on_fill(v, k, size, usd, sell, how);
+    }
     /// Venue `v`'s taker order (`sent` shares after `afford`) finished matching (`filled` shares may be 0).
     fn on_taker_done(&mut self, _v: usize, _k: usize, _sent: f64, _filled: f64, _how: i64) {}
     /// Venue `from`'s fill (signed YES shares) has just become known at the other venue.
     fn on_net(&mut self, _from: usize, _delta: f64) {}
     /// Venue `from`'s fill details (`k`, `size`, `usd`, `sell`) have just become known at the other site (`1 - from`).
     fn on_peer_fill(&mut self, _from: usize, _k: usize, _size: f64, _usd: f64, _sell: bool) {}
+    /// Venue `from`'s fill details including exact arrival timestamp `t` and execution tag `how` (`HOW_*`).
+    #[allow(clippy::too_many_arguments)]
+    fn on_peer_fill_at(&mut self, _t: i64, from: usize, k: usize, size: f64, usd: f64, sell: bool, _how: i64) {
+        self.on_peer_fill(from, k, size, usd, sell);
+    }
 }
 
 /// Engine settings; `from_args` lists the parameter names.
@@ -297,8 +307,8 @@ enum What {
     Take { wire: i64 },
     /// the desk hears of a fill of its quote `id`
     Filled { id: u32, size: f64, usd: f64, sell: bool, how: i64 },
-    /// the other site hears of a fill (signed YES shares + exact fill details), of a quote coming or going
-    PeerNet { k: u8, size: f64, usd: f64, sell: bool, yes: f64 },
+    /// the other site hears of a fill (signed YES shares + exact fill details + tag), of a quote coming or going
+    PeerNet { k: u8, size: f64, usd: f64, sell: bool, yes: f64, how: i64 },
     PeerRest { on: bool },
     /// shares become sellable, proceeds spendable
     Settled { shares: f64, usd: f64 },
@@ -1136,10 +1146,10 @@ impl<'a> Core<'a> {
         } else {
             self.settle(v, k, shares, cash);
         }
-        s.on_fill(v, k, f, usd, sell, how);
+        s.on_fill_at(self.now, v, k, f, usd, sell, how);
         self.due[v] = true;
         let t = self.sync_at(v);
-        self.push(t, v, k, What::PeerNet { k: k as u8, size: f, usd, sell, yes: if k == 0 { f } else { -f } });
+        self.push(t, v, k, What::PeerNet { k: k as u8, size: f, usd, sell, yes: if k == 0 { f } else { -f }, how });
     }
 
     fn settle(&mut self, v: usize, k: usize, shares: f64, usd: f64) {
@@ -1261,11 +1271,11 @@ impl<'a> Core<'a> {
                 }
                 self.book(s, v, k, size, usd, sell, how);
             }
-            What::PeerNet { k: pk, size, usd, sell, yes } => {
+            What::PeerNet { k: pk, size, usd, sell, yes, how } => {
                 self.net_seen[v] += yes;
                 self.peer_rx_t[v] = self.now;
                 s.on_net(v, yes);
-                s.on_peer_fill(v, pk as usize, size, usd, sell);
+                s.on_peer_fill_at(self.now, v, pk as usize, size, usd, sell, how);
                 self.due[1 - v] = true;
             }
             What::PeerRest { on } => {
